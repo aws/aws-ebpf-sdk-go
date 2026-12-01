@@ -5,12 +5,14 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"os/exec"
 	"strings"
 	"syscall"
 	"text/tabwriter"
 	"unsafe"
 
 	goelf "github.com/aws/aws-ebpf-sdk-go/pkg/elfparser"
+	ebpf_progs "github.com/aws/aws-ebpf-sdk-go/pkg/progs"
 	ebpf_tc "github.com/aws/aws-ebpf-sdk-go/pkg/tc"
 	"github.com/fatih/color"
 )
@@ -59,11 +61,13 @@ func main() {
 		{Name: "Test loading Program", Func: TestLoadProg},
 		{Name: "Test loading V6 Program", Func: TestLoadv6Prog},
 		{Name: "Test loading TC filter", Func: TestLoadTCfilter},
+		{Name: "Test loading kfunc Program", Func: TestLoadKfuncProg},
 		{Name: "Test loading Maps without Program", Func: TestLoadMapWithNoProg},
 		{Name: "Test loading Map operations", Func: TestMapOperations},
 		{Name: "Test updating Map size", Func: TestLoadMapWithCustomSize},
 		{Name: "Test bulk Map operations", Func: TestBulkMapOperations},
 		{Name: "Test bulk refresh Map operations", Func: TestBulkRefreshMapOperations},
+		{Name: "Test tail call prog array", Func: TestTailCallProgArray},
 	}
 
 	testSummary := make(map[string]string)
@@ -103,7 +107,7 @@ func main() {
 }
 
 func TestLoadProg() error {
-	gosdkClient := goelf.New()
+	gosdkClient := goelf.New(goelf.Config{})
 	progInfo, _, err := gosdkClient.LoadBpfFile("c/test.bpf.elf", "test")
 	if err != nil {
 		fmt.Println("Load BPF failed", "err:", err)
@@ -117,7 +121,7 @@ func TestLoadProg() error {
 }
 
 func TestLoadv6Prog() error {
-	gosdkClient := goelf.New()
+	gosdkClient := goelf.New(goelf.Config{})
 	progInfo, _, err := gosdkClient.LoadBpfFile("c/test-v6.bpf.elf", "test")
 	if err != nil {
 		fmt.Println("Load BPF failed", "err:", err)
@@ -130,8 +134,37 @@ func TestLoadv6Prog() error {
 	return nil
 }
 
+func TestLoadKfuncProg() error {
+	// The kfuncs live in nf_conntrack, which may be a module that isn't loaded.
+	if out, err := exec.Command("modprobe", "nf_conntrack").CombinedOutput(); err != nil {
+		fmt.Println("modprobe nf_conntrack failed", "err:", err, "output:", strings.TrimSpace(string(out)))
+	}
+	// With nf_conntrack as a module, the kfuncs are only in its BTF, so the
+	// load below goes through fd_array (the SDK logs the resolved module).
+	if _, err := os.Stat("/sys/kernel/btf/nf_conntrack"); err == nil {
+		fmt.Println("nf_conntrack is a module: kfunc calls must use fd_array")
+	} else {
+		fmt.Println("nf_conntrack BTF not found as a module: kfuncs must be in vmlinux")
+	}
+
+	gosdkClient := goelf.New(goelf.Config{})
+	progInfo, _, err := gosdkClient.LoadBpfFile("../test-data/tc.kfunc.bpf.elf", "test")
+	if err != nil {
+		fmt.Println("Load BPF failed", "err:", err)
+		return err
+	}
+
+	for pinPath, prog := range progInfo {
+		fmt.Println("Prog Info: ", "Pin Path: ", pinPath)
+		if prog.Program.ProgFD <= 0 {
+			return fmt.Errorf("invalid prog FD %d for %s", prog.Program.ProgFD, pinPath)
+		}
+	}
+	return nil
+}
+
 func TestLoadMapWithNoProg() error {
-	gosdkClient := goelf.New()
+	gosdkClient := goelf.New(goelf.Config{})
 	_, loadedMap, err := gosdkClient.LoadBpfFile("c/test-map.bpf.elf", "test")
 	if err != nil {
 		fmt.Println("Load BPF failed", "err:", err)
@@ -146,7 +179,7 @@ func TestLoadMapWithNoProg() error {
 }
 
 func TestMapOperations() error {
-	gosdkClient := goelf.New()
+	gosdkClient := goelf.New(goelf.Config{})
 	_, loadedMap, err := gosdkClient.LoadBpfFile("c/test-map.bpf.elf", "operations")
 	if err != nil {
 		fmt.Println("Load BPF failed", "err:", err)
@@ -283,7 +316,7 @@ func TestMapOperations() error {
 }
 
 func TestLoadTCfilter() error {
-	gosdkClient := goelf.New()
+	gosdkClient := goelf.New(goelf.Config{})
 	progInfo, _, err := gosdkClient.LoadBpfFile("c/test.bpf.elf", "test")
 	if err != nil {
 		fmt.Println("Load BPF failed", "err:", err)
@@ -323,7 +356,7 @@ func TestLoadTCfilter() error {
 }
 
 func TestLoadMapWithCustomSize() error {
-	gosdkClient := goelf.New()
+	gosdkClient := goelf.New(goelf.Config{})
 
 	var customData goelf.BpfCustomData
 	customData.FilePath = "c/test-map.bpf.elf"
@@ -346,7 +379,7 @@ func TestLoadMapWithCustomSize() error {
 }
 
 func TestBulkMapOperations() error {
-	gosdkClient := goelf.New()
+	gosdkClient := goelf.New(goelf.Config{})
 	_, loadedMap, err := gosdkClient.LoadBpfFile("c/test-map.bpf.elf", "operations")
 	if err != nil {
 		fmt.Println("Load BPF failed", "err:", err)
@@ -432,7 +465,7 @@ func bpfInetTrieKeyToIPNet(key BPFInetTrieKey) net.IPNet {
 }
 
 func TestBulkRefreshMapOperations() error {
-	gosdkClient := goelf.New()
+	gosdkClient := goelf.New(goelf.Config{})
 	_, loadedMap, err := gosdkClient.LoadBpfFile("c/test-map.bpf.elf", "operations")
 	if err != nil {
 		fmt.Println("Load BPF failed", "err:", err)
@@ -482,5 +515,116 @@ func TestBulkRefreshMapOperations() error {
 	}
 	fmt.Println("Updated 32K entries successfully")
 
+	return nil
+}
+
+func TestTailCallProgArray() error {
+	gosdkClient := goelf.New(goelf.Config{})
+
+	// Load caller programs (contains the prog array map)
+	progInfo, loadedMaps, err := gosdkClient.LoadBpfFile("c/tc.tailcall.bpf.elf", "tailcall")
+	if err != nil {
+		return fmt.Errorf("load tailcall BPF: %w", err)
+	}
+	for pinPath := range progInfo {
+		fmt.Println("  Caller pin path:", pinPath)
+	}
+
+	progArrayMap, ok := loadedMaps["tailcall_map"]
+	if !ok {
+		return fmt.Errorf("tailcall_map not found in loaded maps")
+	}
+	fmt.Println("Found tailcall_map FD:", progArrayMap.MapFD)
+
+	// Load tail call target programs
+	targetProgInfo, _, err := gosdkClient.LoadBpfFile("c/tc.tailcall_target.bpf.elf", "target")
+	if err != nil {
+		return fmt.Errorf("load tailcall targets: %w", err)
+	}
+
+	dropFD, passFD := -1, -1
+	for pinPath, data := range targetProgInfo {
+		switch {
+		case strings.Contains(pinPath, "tailcall_target_drop"):
+			dropFD = data.Program.ProgFD
+		case strings.Contains(pinPath, "tailcall_target_pass"):
+			passFD = data.Program.ProgFD
+		}
+	}
+	if dropFD < 0 || passFD < 0 {
+		return fmt.Errorf("target FDs not found: drop=%d pass=%d", dropFD, passFD)
+	}
+	fmt.Printf("  Drop FD: %d, Pass FD: %d\n", dropFD, passFD)
+
+	// Populate prog array slots
+	if err := progArrayMap.UpdateProgArrayEntry(0, dropFD); err != nil {
+		return fmt.Errorf("update slot 0: %w", err)
+	}
+	if err := progArrayMap.UpdateProgArrayEntry(1, passFD); err != nil {
+		return fmt.Errorf("update slot 1: %w", err)
+	}
+
+	// Verify slots (prog array lookup returns program IDs, not FDs)
+	dropProgInfo, err := ebpf_progs.GetBPFprogInfo(dropFD)
+	if err != nil {
+		return fmt.Errorf("get drop prog info: %w", err)
+	}
+	passProgInfo, err := ebpf_progs.GetBPFprogInfo(passFD)
+	if err != nil {
+		return fmt.Errorf("get pass prog info: %w", err)
+	}
+
+	key0, val0 := uint32(0), uint32(0)
+	if err := progArrayMap.GetMapEntry(uintptr(unsafe.Pointer(&key0)), uintptr(unsafe.Pointer(&val0))); err != nil {
+		return fmt.Errorf("read slot 0: %w", err)
+	}
+	if val0 != dropProgInfo.ID {
+		return fmt.Errorf("slot 0: want prog ID %d, got %d", dropProgInfo.ID, val0)
+	}
+	fmt.Printf("Slot 0 verified: prog ID %d\n", val0)
+
+	key1, val1 := uint32(1), uint32(0)
+	if err := progArrayMap.GetMapEntry(uintptr(unsafe.Pointer(&key1)), uintptr(unsafe.Pointer(&val1))); err != nil {
+		return fmt.Errorf("read slot 1: %w", err)
+	}
+	if val1 != passProgInfo.ID {
+		return fmt.Errorf("slot 1: want prog ID %d, got %d", passProgInfo.ID, val1)
+	}
+	fmt.Printf("Slot 1 verified: prog ID %d\n", val1)
+
+	// Overwrite slot 0 with pass program
+	if err := progArrayMap.UpdateProgArrayEntry(0, passFD); err != nil {
+		return fmt.Errorf("overwrite slot 0: %w", err)
+	}
+	val0 = 0
+	if err := progArrayMap.GetMapEntry(uintptr(unsafe.Pointer(&key0)), uintptr(unsafe.Pointer(&val0))); err != nil {
+		return fmt.Errorf("read overwritten slot 0: %w", err)
+	}
+	if val0 != passProgInfo.ID {
+		return fmt.Errorf("overwritten slot 0: want %d, got %d", passProgInfo.ID, val0)
+	}
+	fmt.Printf("Slot 0 overwrite verified: prog ID %d\n", val0)
+
+	// Delete slot 1 and verify lookup fails
+	if err := progArrayMap.DeleteProgArrayEntry(1); err != nil {
+		return fmt.Errorf("delete slot 1: %w", err)
+	}
+	val1 = 0
+	if err := progArrayMap.GetMapEntry(uintptr(unsafe.Pointer(&key1)), uintptr(unsafe.Pointer(&val1))); err == nil {
+		return fmt.Errorf("slot 1 should be empty after delete, got prog ID %d", val1)
+	}
+	fmt.Println("Slot 1 deletion verified")
+
+	// Negative FD rejected
+	if err := progArrayMap.UpdateProgArrayEntry(0, -1); err == nil {
+		return fmt.Errorf("expected error for negative FD")
+	}
+
+	// Cleanup
+	if err := progArrayMap.DeleteProgArrayEntry(0); err != nil {
+		return fmt.Errorf("cleanup slot 0: %w", err)
+	}
+
+	fmt.Println("Tail call prog array test PASSED!")
 	return nil
 }
