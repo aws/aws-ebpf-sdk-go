@@ -75,9 +75,14 @@ type BpfMapDef struct {
 }
 
 type bpfAttrBPFMapCreate struct {
-	Def      BpfMapDef
-	NumaNode uint32
-	Name     string
+	Type       uint32
+	KeySize    uint32
+	ValueSize  uint32
+	MaxEntries uint32
+	Flags      uint32
+	InnerMapFd uint32
+	NumaNode   uint32
+	MapName    [constdef.BPFObjNameLen]byte
 }
 
 type BpfMapInfo struct {
@@ -180,20 +185,27 @@ type BpfMapAPIs interface {
 	GetBPFmapInfo(mapFD uint32) (BpfMapInfo, error)
 }
 
+func buildMapCreateAttr(MapMetaData CreateEBPFMapInput) bpfAttrBPFMapCreate {
+	// Copying all contents, innerMapFD is 0 since we don't support map-in-map
+	attr := bpfAttrBPFMapCreate{
+		Type:       uint32(MapMetaData.Type),
+		KeySize:    MapMetaData.KeySize,
+		ValueSize:  MapMetaData.ValueSize,
+		MaxEntries: MapMetaData.MaxEntries,
+		Flags:      MapMetaData.Flags,
+		InnerMapFd: 0,
+	}
+	name := MapMetaData.Name
+	if len(name) >= constdef.BPFObjNameLen {
+		name = name[:constdef.BPFObjNameLen-1]
+	}
+	copy(attr.MapName[:], name)
+	return attr
+}
+
 func (m *BpfMap) CreateBPFMap(MapMetaData CreateEBPFMapInput) (BpfMap, error) {
 
-	// Copying all contents, innerMapFD is 0 since we don't support map-in-map
-	mapContents := bpfAttrBPFMapCreate{
-		Def: BpfMapDef{
-			Type:       uint32(MapMetaData.Type),
-			KeySize:    MapMetaData.KeySize,
-			ValueSize:  MapMetaData.ValueSize,
-			MaxEntries: MapMetaData.MaxEntries,
-			Flags:      MapMetaData.Flags,
-			InnerMapFd: 0,
-		},
-		Name: MapMetaData.Name,
-	}
+	mapContents := buildMapCreateAttr(MapMetaData)
 	mapData := unsafe.Pointer(&mapContents)
 	mapDataSize := unsafe.Sizeof(mapContents)
 
