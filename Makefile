@@ -81,7 +81,12 @@ unit-test: $(TESTDATADIR)/vmlinux.h
 unit-test: $(addsuffix .bpf.elf,$(TARGETS))
 unit-test: export AWS_EBPF_SDK_LOG_FILE=$(LOGFILE_PATH)
 unit-test:    ## Run unit tests
-	go test -v -coverprofile=coverage.txt -covermode=atomic ./pkg/...
+	# -p 1 runs one package's tests at a time: several packages (elfparser, maps,
+	# progs, kprobe, xdp) mount/unmount the real, machine-wide /sys/fs/bpf in their
+	# tests, and go test runs separate packages' test binaries concurrently by
+	# default, so one package unmounting bpffs can wipe out pins a concurrently
+	# running package's test just created.
+	go test -p 1 -v -coverprofile=coverage.txt -covermode=atomic ./pkg/...
 
 .PHONY: clean
 clean:

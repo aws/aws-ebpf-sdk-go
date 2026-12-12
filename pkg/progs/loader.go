@@ -493,14 +493,20 @@ func BpfGetMapInfoFromProgInfo(progFD int, numMaps uint32) ([]ebpf_maps.BpfMapIn
 		}
 		log.Infof("Creating temporary map FD - %d", mapfd)
 
-		bpfMapInfo, err := ebpf_maps.GetBPFmapInfo(mapfd)
+		bpfMapInfo, err := mapInfoByFD(mapfd)
 		if err != nil {
-			log.Errorf("failed to get map Info for FD", mapfd)
+			log.Errorf("failed to get map Info for FD %d: %v", mapfd, err)
+			// Close the temporary FD opened just above before bailing out.
+			if closeErr := unix.Close(mapfd); closeErr != nil {
+				log.Errorf("failed to close temporary map FD %d: %v", mapfd, closeErr)
+			}
 			return nil, nil, err
 		}
 
 		log.Infof("Closing map FD %d", mapfd)
-		unix.Close(mapfd)
+		if closeErr := unix.Close(mapfd); closeErr != nil {
+			log.Errorf("failed to close temporary map FD %d: %v", mapfd, closeErr)
+		}
 
 		loadedMaps = append(loadedMaps, bpfMapInfo)
 		loadedMapsIDs = append(loadedMapsIDs, int(associatedMaps[mapIdx]))
@@ -551,6 +557,9 @@ func (attr *BpfObjGet) BpfGetObject() (int, error) {
 // progInfoByFD is GetBPFprogInfo. Overridden in tests.
 var progInfoByFD = GetBPFprogInfo
 
+// mapInfoByFD is ebpf_maps.GetBPFmapInfo. Overridden in tests.
+var mapInfoByFD = ebpf_maps.GetBPFmapInfo
+
 func (m *BpfProgram) GetProgFromPinPath(pinPath string) (BpfProgInfo, int, error) {
 	log.Infof("Printing pinpath - %s ", pinPath)
 	if len(pinPath) == 0 {
@@ -572,8 +581,11 @@ func (m *BpfProgram) GetProgFromPinPath(pinPath string) (BpfProgInfo, int, error
 	log.Infof("Got progFD - %d", progFD)
 	bpfProgInfo, err := progInfoByFD(progFD)
 	if err != nil {
-		log.Errorf("failed to get program Info for FD - %d", progFD)
-		unix.Close(progFD)
+		log.Errorf("failed to get program Info for FD %d: %v", progFD, err)
+		// -1 is returned, so the caller cannot close this FD; close it here.
+		if closeErr := unix.Close(progFD); closeErr != nil {
+			log.Errorf("failed to close prog FD %d: %v", progFD, closeErr)
+		}
 		return bpfProgInfo, -1, err
 	}
 

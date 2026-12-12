@@ -45,6 +45,36 @@ var testNamespacedMaps = []string{
 	"egress_pod_state_map", "cp_ingress_map", "cp_egress_map", "ipcache_map",
 }
 
+var testGlobalMaps = []string{"aws_conntrack_map", "policy_events"}
+
+const testGlobalPinPrefix = "global"
+
+func setOf(names []string) map[string]struct{} {
+	set := make(map[string]struct{}, len(names))
+	for _, n := range names {
+		set[n] = struct{}{}
+	}
+	return set
+}
+
+// testClassifier builds the pin-path classifier the way New does from Config.
+func testClassifier() mapClassifier {
+	return mapClassifier{
+		namespacedMaps:  setOf(testNamespacedMaps),
+		globalMaps:      setOf(testGlobalMaps),
+		globalPinPrefix: testGlobalPinPrefix,
+	}
+}
+
+// testClassifierWith adds fixture-specific namespaced map names.
+func testClassifierWith(extraNamespaced ...string) mapClassifier {
+	c := testClassifier()
+	for _, name := range extraNamespaced {
+		c.namespacedMaps[name] = struct{}{}
+	}
+	return c
+}
+
 var (
 	MAP_SECTION_INDEX = 8
 	MAP_TYPE_1        = int(constdef.BPF_MAP_TYPE_LRU_HASH.Index())
@@ -127,7 +157,7 @@ func TestLoad(t *testing.T) {
 
 			elfFile, err := elf.NewFile(f)
 			assert.NoError(t, err)
-			elfLoader := newElfLoader(elfFile, m.ebpf_maps, m.ebpf_progs, "test", nil)
+			elfLoader := newElfLoader(elfFile, m.ebpf_maps, m.ebpf_progs, "test", testClassifier())
 			loadedProgs, loadedMaps, err := elfLoader.doLoadELF(BpfCustomData{})
 			assert.NoError(t, err)
 			assert.Equal(t, tt.wantProg, len(loadedProgs))
@@ -167,7 +197,7 @@ func TestParseSection(t *testing.T) {
 
 			elfFile, err := elf.NewFile(f)
 			assert.NoError(t, err)
-			elfLoader := newElfLoader(elfFile, m.ebpf_maps, m.ebpf_progs, "test", nil)
+			elfLoader := newElfLoader(elfFile, m.ebpf_maps, m.ebpf_progs, "test", testClassifier())
 
 			err = elfLoader.parseSection()
 			if tt.wantErr != nil {
@@ -209,7 +239,7 @@ func TestParseSection(t *testing.T) {
 
 			elfFile, err := elf.NewFile(f)
 			assert.NoError(t, err)
-			elfLoader := newElfLoader(elfFile, m.ebpf_maps, m.ebpf_progs, "test", nil)
+			elfLoader := newElfLoader(elfFile, m.ebpf_maps, m.ebpf_progs, "test", testClassifier())
 
 			err = elfLoader.parseSection()
 			if tt.wantErr != nil {
@@ -250,7 +280,7 @@ func TestParseSection(t *testing.T) {
 
 			elfFile, err := elf.NewFile(f)
 			assert.NoError(t, err)
-			elfLoader := newElfLoader(elfFile, m.ebpf_maps, m.ebpf_progs, "test", nil)
+			elfLoader := newElfLoader(elfFile, m.ebpf_maps, m.ebpf_progs, "test", testClassifier())
 
 			err = elfLoader.parseSection()
 			assert.NoError(t, err)
@@ -298,7 +328,7 @@ func TestParseSection(t *testing.T) {
 
 			elfFile, err := elf.NewFile(f)
 			assert.NoError(t, err)
-			elfLoader := newElfLoader(elfFile, m.ebpf_maps, m.ebpf_progs, "test", nil)
+			elfLoader := newElfLoader(elfFile, m.ebpf_maps, m.ebpf_progs, "test", testClassifier())
 
 			err = elfLoader.parseSection()
 			if tt.wantErr != nil {
@@ -348,7 +378,7 @@ func TestParseSection(t *testing.T) {
 
 			elfFile, err := elf.NewFile(f)
 			assert.NoError(t, err)
-			elfLoader := newElfLoader(elfFile, m.ebpf_maps, m.ebpf_progs, "test", nil)
+			elfLoader := newElfLoader(elfFile, m.ebpf_maps, m.ebpf_progs, "test", testClassifier())
 
 			err = elfLoader.parseSection()
 			if tt.wantErr != nil {
@@ -405,7 +435,7 @@ func TestParseMap(t *testing.T) {
 
 			elfFile, err := elf.NewFile(f)
 			assert.NoError(t, err)
-			elfLoader := newElfLoader(elfFile, m.ebpf_maps, m.ebpf_progs, "test", nil)
+			elfLoader := newElfLoader(elfFile, m.ebpf_maps, m.ebpf_progs, "test", testClassifier())
 
 			err = elfLoader.parseSection()
 			assert.NoError(t, err)
@@ -453,7 +483,7 @@ func TestParseMap(t *testing.T) {
 			var parsedMapData []int
 			elfFile, err := elf.NewFile(f)
 			assert.NoError(t, err)
-			elfLoader := newElfLoader(elfFile, m.ebpf_maps, m.ebpf_progs, "test", nil)
+			elfLoader := newElfLoader(elfFile, m.ebpf_maps, m.ebpf_progs, "test", testClassifier())
 
 			err = elfLoader.parseSection()
 			assert.NoError(t, err)
@@ -532,7 +562,7 @@ func TestParseProg(t *testing.T) {
 
 			elfFile, err := elf.NewFile(f)
 			assert.NoError(t, err)
-			elfLoader := newElfLoader(elfFile, m.ebpf_maps, m.ebpf_progs, "test", nil)
+			elfLoader := newElfLoader(elfFile, m.ebpf_maps, m.ebpf_progs, "test", testClassifier())
 
 			err = elfLoader.parseSection()
 			assert.NoError(t, err)
@@ -588,6 +618,7 @@ func TestRecovery(t *testing.T) {
 	progtests := []struct {
 		name          string
 		elfFileName   string
+		globalMaps    []string
 		wantMap       int
 		wantProg      int
 		recoverGlobal bool
@@ -595,8 +626,10 @@ func TestRecovery(t *testing.T) {
 		wantErr       error
 	}{
 		{
-			name:          "Recover Global maps",
-			elfFileName:   "../../test-data/test.map.bpf.elf",
+			name:        "Recover Global maps",
+			elfFileName: "../../test-data/test.map.bpf.elf",
+			// Pins one global map; declaring all of testGlobalMaps would be a partial recovery.
+			globalMaps:    []string{"aws_conntrack_map"},
 			wantMap:       1,
 			recoverGlobal: true,
 			wantErr:       nil,
@@ -615,7 +648,12 @@ func TestRecovery(t *testing.T) {
 			m := setup(t, tt.elfFileName)
 			defer m.ctrl.Finish()
 
-			bpfSDKclient := New(Config{NamespacedMaps: testNamespacedMaps})
+			globalMaps := testGlobalMaps
+			if tt.globalMaps != nil {
+				globalMaps = tt.globalMaps
+			}
+			bpfSDKclient, err := New(Config{NamespacedMaps: testNamespacedMaps, GlobalMaps: globalMaps, GlobalPinPrefix: testGlobalPinPrefix})
+			require.NoError(t, err)
 
 			if tt.recoverGlobal {
 				_, _, err := bpfSDKclient.LoadBpfFile(m.path, "global")
@@ -629,7 +667,8 @@ func TestRecovery(t *testing.T) {
 					assert.Equal(t, tt.wantMap, len(recoveredMaps))
 				}
 			} else {
-				_, _, err := bpfSDKclient.LoadBpfFile(m.path, "test")
+				// Legacy "-" identifiers are skipped as unparseable, so use "@".
+				_, _, err := bpfSDKclient.LoadBpfFile(m.path, "test@default")
 				if err != nil {
 					assert.NoError(t, err)
 				}
@@ -645,6 +684,1411 @@ func TestRecovery(t *testing.T) {
 	}
 }
 
+func closeBpfDataFDs(t *testing.T, programs map[string]BpfData, maps map[string]ebpf_maps.BpfMap) {
+	t.Helper()
+
+	fds := make(map[int]struct{})
+	for _, data := range programs {
+		if data.Program.ProgFD > 0 {
+			fds[data.Program.ProgFD] = struct{}{}
+		}
+		for _, bpfMap := range data.Maps {
+			if bpfMap.MapFD > 0 {
+				fds[int(bpfMap.MapFD)] = struct{}{}
+			}
+		}
+	}
+	for _, bpfMap := range maps {
+		if bpfMap.MapFD > 0 {
+			fds[int(bpfMap.MapFD)] = struct{}{}
+		}
+	}
+	for fd := range fds {
+		assert.NoError(t, unix.Close(fd))
+	}
+}
+
+func clearTestGlobalMapCache() {
+	for _, mapName := range testGlobalMaps {
+		sdkCache.Delete(mapName)
+	}
+}
+
+// TestRecoverGlobalMapsReturnsPartialSet: only some of GlobalMaps are pinned; the recovered map is
+// returned with ErrPartialRecovery and stays cached.
+func TestRecoverGlobalMapsReturnsPartialSet(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("requires root to load and recover BPF objects")
+	}
+	if !assert.NoError(t, utils.Mount_bpf_fs()) {
+		return
+	}
+	defer func() {
+		assert.NoError(t, utils.Unmount_bpf_fs())
+	}()
+
+	clearTestGlobalMapCache()
+	defer clearTestGlobalMapCache()
+
+	client, err := New(Config{
+		NamespacedMaps:  testNamespacedMaps,
+		GlobalMaps:      testGlobalMaps,
+		GlobalPinPrefix: testGlobalPinPrefix,
+	})
+	require.NoError(t, err)
+
+	_, loadedMaps, err := client.LoadBpfFile("../../test-data/test.map.bpf.elf", "global")
+	require.NoError(t, err)
+	closeBpfDataFDs(t, nil, loadedMaps)
+	clearTestGlobalMapCache()
+
+	recovered, err := client.RecoverGlobalMaps()
+	defer closeBpfDataFDs(t, nil, recovered)
+
+	if assert.Error(t, err) {
+		assert.True(t, errors.Is(err, ErrPartialRecovery), "got %v", err)
+		assert.Contains(t, err.Error(), "policy_events", "the error should name the missing map")
+	}
+	assert.Len(t, recovered, 1)
+	assert.Contains(t, recovered, constdef.MAP_BPF_FS+"global_aws_conntrack_map")
+
+	_, cached := sdkCache.Get("aws_conntrack_map")
+	assert.True(t, cached, "the recovered global map must stay cached")
+	_, cached = sdkCache.Get("policy_events")
+	assert.False(t, cached)
+}
+
+// TestRecoverGlobalMapsRecoversCompleteSet: Config matches what is pinned, so recovery succeeds.
+func TestRecoverGlobalMapsRecoversCompleteSet(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("requires root to load and recover BPF objects")
+	}
+	if !assert.NoError(t, utils.Mount_bpf_fs()) {
+		return
+	}
+	defer func() {
+		assert.NoError(t, utils.Unmount_bpf_fs())
+	}()
+
+	clearTestGlobalMapCache()
+	defer clearTestGlobalMapCache()
+
+	client, err := New(Config{
+		NamespacedMaps:  testNamespacedMaps,
+		GlobalMaps:      []string{"aws_conntrack_map"},
+		GlobalPinPrefix: testGlobalPinPrefix,
+	})
+	require.NoError(t, err)
+
+	_, loadedMaps, err := client.LoadBpfFile("../../test-data/test.map.bpf.elf", "global")
+	require.NoError(t, err)
+	closeBpfDataFDs(t, nil, loadedMaps)
+	clearTestGlobalMapCache()
+
+	recovered, err := client.RecoverGlobalMaps()
+	require.NoError(t, err)
+	assert.Len(t, recovered, 1)
+	defer closeBpfDataFDs(t, nil, recovered)
+
+	cachedFD, cached := sdkCache.Get("aws_conntrack_map")
+	assert.True(t, cached, "a successful recovery must leave the global map cached")
+	assert.Greater(t, cachedFD, 0)
+}
+
+func TestRecoverGlobalMapsWithMissingMapDirectory(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("requires root to mount bpffs")
+	}
+	if !assert.NoError(t, utils.Mount_bpf_fs()) {
+		return
+	}
+	defer func() {
+		assert.NoError(t, utils.Unmount_bpf_fs())
+	}()
+
+	if _, err := os.Stat(constdef.MAP_BPF_FS); err == nil {
+		t.Skip("test requires a fresh bpffs mount with no maps directory")
+	} else if !os.IsNotExist(err) {
+		require.NoError(t, err)
+	}
+
+	client, err := New(Config{
+		NamespacedMaps:  testNamespacedMaps,
+		GlobalMaps:      testGlobalMaps,
+		GlobalPinPrefix: testGlobalPinPrefix,
+	})
+	require.NoError(t, err)
+
+	recovered, err := client.RecoverGlobalMaps()
+	require.NoError(t, err)
+	assert.Empty(t, recovered)
+}
+
+// TestRecoverGlobalMapsRecoveredNoneFromExistingPins: pins exist but none match GlobalPinPrefix.
+func TestRecoverGlobalMapsRecoveredNoneFromExistingPins(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("requires root to load and recover BPF objects")
+	}
+	if !assert.NoError(t, utils.Mount_bpf_fs()) {
+		return
+	}
+	defer func() {
+		assert.NoError(t, utils.Unmount_bpf_fs())
+	}()
+
+	clearTestGlobalMapCache()
+	defer clearTestGlobalMapCache()
+
+	loader, err := New(Config{
+		NamespacedMaps:  testNamespacedMaps,
+		GlobalMaps:      testGlobalMaps,
+		GlobalPinPrefix: testGlobalPinPrefix,
+	})
+	require.NoError(t, err)
+
+	_, loadedMaps, err := loader.LoadBpfFile("../../test-data/test.map.bpf.elf", "global")
+	if !assert.NoError(t, err) {
+		return
+	}
+	closeBpfDataFDs(t, nil, loadedMaps)
+	clearTestGlobalMapCache()
+
+	client, err := New(Config{
+		NamespacedMaps:  testNamespacedMaps,
+		GlobalMaps:      testGlobalMaps,
+		GlobalPinPrefix: "notglobal",
+	})
+	require.NoError(t, err)
+
+	recovered, err := client.RecoverGlobalMaps()
+	if assert.Error(t, err) {
+		assert.Nil(t, recovered)
+		assert.Contains(t, err.Error(), "recovered no global maps")
+	}
+}
+
+// TestRecoverGlobalMapsSkipsUnreadablePin: one unreadable global pin is skipped; the rest are
+// returned with ErrPartialRecovery.
+func TestRecoverGlobalMapsSkipsUnreadablePin(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("requires root to load and recover BPF objects")
+	}
+	if !assert.NoError(t, utils.Mount_bpf_fs()) {
+		return
+	}
+	defer func() {
+		assert.NoError(t, utils.Unmount_bpf_fs())
+	}()
+
+	clearTestGlobalMapCache()
+	defer clearTestGlobalMapCache()
+
+	loader, err := New(Config{
+		NamespacedMaps:  testNamespacedMaps,
+		GlobalMaps:      testGlobalMaps,
+		GlobalPinPrefix: testGlobalPinPrefix,
+	})
+	require.NoError(t, err)
+
+	_, loadedMaps, err := loader.LoadBpfFile("../../test-data/tc.ingress.bpf.elf", "global")
+	if !assert.NoError(t, err) {
+		return
+	}
+	closeBpfDataFDs(t, nil, loadedMaps)
+	clearTestGlobalMapCache()
+
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+	mockBpfMapAPI := mock_ebpf_maps.NewMockBpfMapAPIs(ctrl)
+	mockBpfMapAPI.EXPECT().GetMapFromPinPath(gomock.Any()).AnyTimes().DoAndReturn(
+		func(pinPath string) (ebpf_maps.BpfMapInfo, error) {
+			if strings.Contains(pinPath, "policy_events") {
+				return ebpf_maps.BpfMapInfo{}, errors.New("injected unreadable pin")
+			}
+			return (&ebpf_maps.BpfMap{}).GetMapFromPinPath(pinPath)
+		},
+	)
+
+	client := &bpfSDKClient{
+		mapClassifier: mapClassifier{
+			namespacedMaps:  setOf(testNamespacedMaps),
+			globalMaps:      setOf(testGlobalMaps),
+			globalPinPrefix: testGlobalPinPrefix,
+		},
+		mapApi:  mockBpfMapAPI,
+		progApi: &ebpf_progs.BpfProgram{},
+	}
+
+	recovered, err := client.RecoverGlobalMaps()
+	defer closeBpfDataFDs(t, nil, recovered)
+
+	if assert.Error(t, err) {
+		assert.True(t, errors.Is(err, ErrPartialRecovery), "got %v", err)
+		assert.Contains(t, err.Error(), "injected unreadable pin")
+	}
+	assert.Len(t, recovered, 1)
+	assert.Contains(t, recovered, constdef.MAP_BPF_FS+"global_aws_conntrack_map")
+
+	_, cached := sdkCache.Get("aws_conntrack_map")
+	assert.True(t, cached)
+	_, cached = sdkCache.Get("policy_events")
+	assert.False(t, cached)
+}
+
+// TestRecoverGlobalMapsFailsWhenBpfFsNotMounted: a non-bpffs mount at BPF_DIR_MNT fails fast.
+func TestRecoverGlobalMapsFailsWhenBpfFsNotMounted(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("requires root to mount tmpfs over /sys/fs/bpf")
+	}
+	require.NoError(t, unix.Mount("tmpfs", constdef.BPF_DIR_MNT, "tmpfs", 0, ""))
+	defer func() {
+		assert.NoError(t, unix.Unmount(constdef.BPF_DIR_MNT, 0))
+	}()
+
+	client, err := New(Config{
+		NamespacedMaps:  testNamespacedMaps,
+		GlobalMaps:      testGlobalMaps,
+		GlobalPinPrefix: testGlobalPinPrefix,
+	})
+	require.NoError(t, err)
+
+	recovered, err := client.RecoverGlobalMaps()
+	assert.Nil(t, recovered)
+	assert.ErrorContains(t, err, "please make sure it is mounted")
+}
+
+// TestRecoverGlobalMapsSkipsUnparseablePin: an unparseable pin is skipped without an error.
+func TestRecoverGlobalMapsSkipsUnparseablePin(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("requires root to load and recover BPF objects")
+	}
+	if !assert.NoError(t, utils.Mount_bpf_fs()) {
+		return
+	}
+	defer func() {
+		assert.NoError(t, utils.Unmount_bpf_fs())
+	}()
+
+	clearTestGlobalMapCache()
+	defer clearTestGlobalMapCache()
+
+	client, err := New(Config{
+		NamespacedMaps:  testNamespacedMaps,
+		GlobalMaps:      []string{"aws_conntrack_map"},
+		GlobalPinPrefix: testGlobalPinPrefix,
+	})
+	require.NoError(t, err)
+
+	_, loadedMaps, err := client.LoadBpfFile("../../test-data/test.map.bpf.elf", "global")
+	require.NoError(t, err)
+
+	// bpffs rejects open(O_CREAT), so pin the same map again under an unparseable name
+	// via PinObject; must happen before the FD is closed.
+	strayPin := constdef.MAP_BPF_FS + "hello-udp-748dc8d996-default_ingress_map"
+	require.NoError(t, utils.PinObject(loadedMaps["aws_conntrack_map"].MapFD, strayPin))
+	defer utils.UnPinObject(strayPin)
+
+	closeBpfDataFDs(t, nil, loadedMaps)
+	clearTestGlobalMapCache()
+
+	recovered, err := client.RecoverGlobalMaps()
+	require.NoError(t, err)
+	assert.Len(t, recovered, 1)
+	defer closeBpfDataFDs(t, nil, recovered)
+
+	_, cached := sdkCache.Get("aws_conntrack_map")
+	assert.True(t, cached, "the valid global map must still recover despite the stray pin")
+}
+
+// TestRecoverGlobalMapsRecoversEmptySetWhenNoGlobalMapsConfigured: no GlobalMaps configured returns
+// an empty set and nil error. New() rejects this, so the client is hand-built.
+func TestRecoverGlobalMapsRecoversEmptySetWhenNoGlobalMapsConfigured(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("requires root to mount bpffs")
+	}
+	if !assert.NoError(t, utils.Mount_bpf_fs()) {
+		return
+	}
+	defer func() {
+		assert.NoError(t, utils.Unmount_bpf_fs())
+	}()
+
+	client := &bpfSDKClient{
+		mapClassifier: mapClassifier{
+			namespacedMaps:  setOf(testNamespacedMaps),
+			globalPinPrefix: testGlobalPinPrefix,
+		},
+		mapApi:  &ebpf_maps.BpfMap{},
+		progApi: &ebpf_progs.BpfProgram{},
+	}
+
+	recovered, err := client.RecoverGlobalMaps()
+	assert.NoError(t, err)
+	assert.Empty(t, recovered)
+}
+
+// TestRecoverGlobalMapsSkipsMapFDFromIDError: a failed FD lookup skips that map; the earlier one is
+// returned with ErrPartialRecovery.
+func TestRecoverGlobalMapsSkipsMapFDFromIDError(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("requires root to load and recover BPF objects")
+	}
+	if !assert.NoError(t, utils.Mount_bpf_fs()) {
+		return
+	}
+	defer func() {
+		assert.NoError(t, utils.Unmount_bpf_fs())
+	}()
+
+	clearTestGlobalMapCache()
+	defer clearTestGlobalMapCache()
+
+	loader, err := New(Config{
+		NamespacedMaps:  testNamespacedMaps,
+		GlobalMaps:      testGlobalMaps,
+		GlobalPinPrefix: testGlobalPinPrefix,
+	})
+	require.NoError(t, err)
+
+	// aws_conntrack_map is walked first, so the injected failure hits policy_events.
+	_, loadedMaps, err := loader.LoadBpfFile("../../test-data/tc.ingress.bpf.elf", "global")
+	if !assert.NoError(t, err) {
+		return
+	}
+	closeBpfDataFDs(t, nil, loadedMaps)
+	clearTestGlobalMapCache()
+
+	var calls int
+	orig := mapFDFromID
+	t.Cleanup(func() { mapFDFromID = orig })
+	mapFDFromID = func(id int) (int, error) {
+		calls++
+		if calls > 1 {
+			return -1, errors.New("injected FD lookup error")
+		}
+		return orig(id)
+	}
+
+	recovered, err := loader.RecoverGlobalMaps()
+	defer closeBpfDataFDs(t, nil, recovered)
+
+	if assert.Error(t, err) {
+		assert.True(t, errors.Is(err, ErrPartialRecovery), "got %v", err)
+		assert.Contains(t, err.Error(), "unable to get FD from ID")
+	}
+	assert.Len(t, recovered, 1)
+	assert.Contains(t, recovered, constdef.MAP_BPF_FS+"global_aws_conntrack_map")
+
+	_, cached := sdkCache.Get("aws_conntrack_map")
+	assert.True(t, cached)
+	_, cached = sdkCache.Get("policy_events")
+	assert.False(t, cached)
+}
+
+// TestRecoverGlobalMapsAllPinsUnreadableIsPartialNotMismatch: every pin unreadable is partial, not the
+// "none matched the prefix" hard error.
+func TestRecoverGlobalMapsAllPinsUnreadableIsPartialNotMismatch(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("requires root to load and recover BPF objects")
+	}
+	if !assert.NoError(t, utils.Mount_bpf_fs()) {
+		return
+	}
+	defer func() {
+		assert.NoError(t, utils.Unmount_bpf_fs())
+	}()
+
+	clearTestGlobalMapCache()
+	defer clearTestGlobalMapCache()
+
+	loader, err := New(Config{
+		NamespacedMaps:  testNamespacedMaps,
+		GlobalMaps:      testGlobalMaps,
+		GlobalPinPrefix: testGlobalPinPrefix,
+	})
+	require.NoError(t, err)
+
+	_, loadedMaps, err := loader.LoadBpfFile("../../test-data/tc.ingress.bpf.elf", "global")
+	if !assert.NoError(t, err) {
+		return
+	}
+	closeBpfDataFDs(t, nil, loadedMaps)
+	clearTestGlobalMapCache()
+
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+	mockBpfMapAPI := mock_ebpf_maps.NewMockBpfMapAPIs(ctrl)
+	mockBpfMapAPI.EXPECT().GetMapFromPinPath(gomock.Any()).AnyTimes().Return(
+		ebpf_maps.BpfMapInfo{}, errors.New("injected unreadable pin"))
+
+	client := &bpfSDKClient{
+		mapClassifier: mapClassifier{
+			namespacedMaps:  setOf(testNamespacedMaps),
+			globalMaps:      setOf(testGlobalMaps),
+			globalPinPrefix: testGlobalPinPrefix,
+		},
+		mapApi:  mockBpfMapAPI,
+		progApi: &ebpf_progs.BpfProgram{},
+	}
+
+	recovered, err := client.RecoverGlobalMaps()
+	if assert.Error(t, err) {
+		assert.True(t, errors.Is(err, ErrPartialRecovery), "got %v", err)
+		assert.NotContains(t, err.Error(), "none matched")
+	}
+	assert.Empty(t, recovered)
+	for _, name := range testGlobalMaps {
+		_, cached := sdkCache.Get(name)
+		assert.False(t, cached)
+	}
+}
+
+func TestRecoverAllBpfProgramsAndMapsReturnsPartialResults(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("requires root to load and recover BPF objects")
+	}
+	if !assert.NoError(t, utils.Mount_bpf_fs()) {
+		return
+	}
+	defer func() {
+		assert.NoError(t, utils.Unmount_bpf_fs())
+	}()
+
+	// Keep FDs cached by other tests from changing which FD source is exercised.
+	clearTestGlobalMapCache()
+	defer clearTestGlobalMapCache()
+
+	client, err := New(Config{
+		NamespacedMaps:  testNamespacedMaps,
+		GlobalMaps:      testGlobalMaps,
+		GlobalPinPrefix: testGlobalPinPrefix,
+	})
+	require.NoError(t, err)
+
+	// Legacy-format pins sort first; recovery must report them and keep walking.
+	malformedPrograms, malformedMaps, err := client.LoadBpfFile(
+		"../../test-data/recoverydata.bpf.elf",
+		"aaa-legacy",
+	)
+	if !assert.NoError(t, err) {
+		return
+	}
+	closeBpfDataFDs(t, malformedPrograms, malformedMaps)
+
+	validPrograms, validMaps, err := client.LoadBpfFile(
+		"../../test-data/recoverydata.bpf.elf",
+		"zzz@default",
+	)
+	if !assert.NoError(t, err) {
+		return
+	}
+	closeBpfDataFDs(t, validPrograms, validMaps)
+
+	recovered, err := client.RecoverAllBpfProgramsAndMaps()
+	defer closeBpfDataFDs(t, recovered, nil)
+
+	assert.Error(t, err)
+	assert.Contains(t, err.Error(), "partial recovery")
+	assert.Contains(t, err.Error(), "aaa-legacy")
+	assert.Equal(t, len(validPrograms), len(recovered))
+
+	for pinPath, expected := range validPrograms {
+		actual, ok := recovered[pinPath]
+		if !assert.True(t, ok, "valid program %s should be recovered", pinPath) {
+			continue
+		}
+		assert.NotZero(t, actual.Program.ProgFD)
+		assert.Equal(t, len(expected.Maps), len(actual.Maps))
+		for mapName := range expected.Maps {
+			recoveredMap, ok := actual.Maps[mapName]
+			assert.True(t, ok, "map %s for program %s should be recovered", mapName, pinPath)
+			if ok {
+				assert.NotZero(t, recoveredMap.MapFD)
+			}
+		}
+	}
+
+	for pinPath := range malformedPrograms {
+		assert.NotContains(t, recovered, pinPath)
+	}
+}
+
+// TestRecoverAllBpfProgramsAndMapsRecoversAllWorkloads: all-valid pins recover every workload with a nil error.
+func TestRecoverAllBpfProgramsAndMapsRecoversAllWorkloads(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("requires root to load and recover BPF objects")
+	}
+	if !assert.NoError(t, utils.Mount_bpf_fs()) {
+		return
+	}
+	defer func() {
+		assert.NoError(t, utils.Unmount_bpf_fs())
+	}()
+
+	clearTestGlobalMapCache()
+	defer clearTestGlobalMapCache()
+
+	client, err := New(Config{
+		NamespacedMaps:  testNamespacedMaps,
+		GlobalMaps:      testGlobalMaps,
+		GlobalPinPrefix: testGlobalPinPrefix,
+	})
+	require.NoError(t, err)
+
+	// A pod name containing a dot (converted to "_") must still key under the right identifier.
+	firstPrograms, firstMaps, err := client.LoadBpfFile(
+		"../../test-data/recoverydata.bpf.elf",
+		"app_a@default",
+	)
+	if !assert.NoError(t, err) {
+		return
+	}
+	closeBpfDataFDs(t, firstPrograms, firstMaps)
+
+	secondPrograms, secondMaps, err := client.LoadBpfFile(
+		"../../test-data/recoverydata.bpf.elf",
+		"app-b@kube-system",
+	)
+	if !assert.NoError(t, err) {
+		return
+	}
+	closeBpfDataFDs(t, secondPrograms, secondMaps)
+
+	recovered, err := client.RecoverAllBpfProgramsAndMaps()
+	defer closeBpfDataFDs(t, recovered, nil)
+
+	// No partial error expected.
+	assert.NoError(t, err)
+	assert.Equal(t, len(firstPrograms)+len(secondPrograms), len(recovered))
+
+	for _, loaded := range []map[string]BpfData{firstPrograms, secondPrograms} {
+		for pinPath, expected := range loaded {
+			actual, ok := recovered[pinPath]
+			if !assert.True(t, ok, "program %s should be recovered", pinPath) {
+				continue
+			}
+			// Fresh FDs for every program and its maps.
+			assert.NotZero(t, actual.Program.ProgFD)
+			assert.Equal(t, len(expected.Maps), len(actual.Maps))
+			for mapName := range expected.Maps {
+				recoveredMap, ok := actual.Maps[mapName]
+				if assert.True(t, ok, "map %s for program %s should be recovered", mapName, pinPath) {
+					assert.NotZero(t, recoveredMap.MapFD)
+				}
+			}
+		}
+	}
+}
+
+// TestRecoverAllBpfProgramsAndMapsWrapsErrPartialRecovery: partial failure is matchable via errors.Is.
+func TestRecoverAllBpfProgramsAndMapsWrapsErrPartialRecovery(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("requires root to load and recover BPF objects")
+	}
+	if !assert.NoError(t, utils.Mount_bpf_fs()) {
+		return
+	}
+	defer func() {
+		assert.NoError(t, utils.Unmount_bpf_fs())
+	}()
+
+	clearTestGlobalMapCache()
+	defer clearTestGlobalMapCache()
+
+	client, err := New(Config{
+		NamespacedMaps:  testNamespacedMaps,
+		GlobalMaps:      testGlobalMaps,
+		GlobalPinPrefix: testGlobalPinPrefix,
+	})
+	require.NoError(t, err)
+
+	// The legacy pin is skipped and recorded; the valid workload still recovers.
+	legacyPrograms, legacyMaps, err := client.LoadBpfFile(
+		"../../test-data/recoverydata.bpf.elf",
+		"legacy-format",
+	)
+	if !assert.NoError(t, err) {
+		return
+	}
+	closeBpfDataFDs(t, legacyPrograms, legacyMaps)
+
+	validPrograms, validMaps, err := client.LoadBpfFile(
+		"../../test-data/recoverydata.bpf.elf",
+		"valid@default",
+	)
+	if !assert.NoError(t, err) {
+		return
+	}
+	closeBpfDataFDs(t, validPrograms, validMaps)
+
+	recovered, err := client.RecoverAllBpfProgramsAndMaps()
+	defer closeBpfDataFDs(t, recovered, nil)
+
+	assert.Equal(t, len(validPrograms), len(recovered))
+	if assert.Error(t, err) {
+		assert.True(t, errors.Is(err, ErrPartialRecovery),
+			"partial recovery must wrap ErrPartialRecovery, got %v", err)
+	}
+}
+
+// TestRecoverAllBpfProgramsAndMapsSkipsUnparseableProgPin: a prog pin with no "@" is skipped and reported.
+func TestRecoverAllBpfProgramsAndMapsSkipsUnparseableProgPin(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("requires root to load and recover BPF objects")
+	}
+	if !assert.NoError(t, utils.Mount_bpf_fs()) {
+		return
+	}
+	defer func() {
+		assert.NoError(t, utils.Unmount_bpf_fs())
+	}()
+
+	clearTestGlobalMapCache()
+	defer clearTestGlobalMapCache()
+
+	client, err := New(Config{
+		NamespacedMaps:  testNamespacedMaps,
+		GlobalMaps:      testGlobalMaps,
+		GlobalPinPrefix: testGlobalPinPrefix,
+	})
+	require.NoError(t, err)
+
+	// Programs pinned under "legacy-format" have no "@" and must be skipped.
+	legacyPrograms, legacyMaps, err := client.LoadBpfFile(
+		"../../test-data/recoverydata.bpf.elf",
+		"legacy-format",
+	)
+	if !assert.NoError(t, err) {
+		return
+	}
+	closeBpfDataFDs(t, legacyPrograms, legacyMaps)
+
+	recovered, err := client.RecoverAllBpfProgramsAndMaps()
+	defer closeBpfDataFDs(t, recovered, nil)
+
+	if assert.Error(t, err) {
+		assert.True(t, errors.Is(err, ErrPartialRecovery),
+			"skipped prog pins must surface as ErrPartialRecovery, got %v", err)
+		assert.Contains(t, err.Error(), "unrecognized pin format")
+	}
+	for pinPath := range legacyPrograms {
+		assert.NotContains(t, recovered, pinPath)
+	}
+}
+
+// TestRecoverAllBpfProgramsAndMapsDoesNotLeakFDs: map FDs opened for a dropped program are closed.
+func TestRecoverAllBpfProgramsAndMapsDoesNotLeakFDs(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("requires root to load and recover BPF objects")
+	}
+	if !assert.NoError(t, utils.Mount_bpf_fs()) {
+		return
+	}
+	defer func() {
+		assert.NoError(t, utils.Unmount_bpf_fs())
+	}()
+
+	clearTestGlobalMapCache()
+	defer clearTestGlobalMapCache()
+
+	client, err := New(Config{
+		NamespacedMaps:  testNamespacedMaps,
+		GlobalMaps:      testGlobalMaps,
+		GlobalPinPrefix: testGlobalPinPrefix,
+	})
+	require.NoError(t, err)
+
+	loadedPrograms, loadedMaps, err := client.LoadBpfFile(
+		"../../test-data/recoverydata.bpf.elf",
+		"leaktest@default",
+	)
+	if !assert.NoError(t, err) {
+		return
+	}
+
+	// Remove the program pin, not the map pin: only then does the map walk open an FD
+	// that nothing in the result owns, exercising the deferred cleanup.
+	missingProgPin := constdef.PROG_BPF_FS + "leaktest@default_handle_ingress"
+	if !assert.NoError(t, os.Remove(missingProgPin)) {
+		closeBpfDataFDs(t, loadedPrograms, loadedMaps)
+		return
+	}
+	closeBpfDataFDs(t, loadedPrograms, loadedMaps)
+
+	before := openFDCount(t)
+
+	recovered, err := client.RecoverAllBpfProgramsAndMaps()
+	defer closeBpfDataFDs(t, recovered, nil)
+	assert.NoError(t, err)
+	assert.NotContains(t, recovered, missingProgPin)
+
+	after := openFDCount(t)
+
+	// Only FDs owned by the result are expected to remain open.
+	owned := 0
+	for _, data := range recovered {
+		if data.Program.ProgFD > 0 {
+			owned++
+		}
+		for _, m := range data.Maps {
+			if m.MapFD > 0 {
+				owned++
+			}
+		}
+	}
+	// Exact bound: without the deferred cleanup this grows by one.
+	assert.LessOrEqual(t, after, before+owned,
+		"recovery leaked FDs: before=%d after=%d owned-by-result=%d", before, after, owned)
+}
+
+// openFDCount counts /proc/self/fd entries; it fails the test rather than return 0.
+func openFDCount(t *testing.T) int {
+	t.Helper()
+	entries, err := os.ReadDir("/proc/self/fd")
+	if err != nil {
+		t.Fatalf("read /proc/self/fd: %v", err)
+	}
+	return len(entries)
+}
+
+func TestRecoverAllBpfProgramsAndMapsDropsProgramWithMissingMap(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("requires root to load and recover BPF objects")
+	}
+	if !assert.NoError(t, utils.Mount_bpf_fs()) {
+		return
+	}
+	defer func() {
+		assert.NoError(t, utils.Unmount_bpf_fs())
+	}()
+
+	clearTestGlobalMapCache()
+	defer clearTestGlobalMapCache()
+
+	client, err := New(Config{
+		NamespacedMaps:  testNamespacedMaps,
+		GlobalMaps:      testGlobalMaps,
+		GlobalPinPrefix: testGlobalPinPrefix,
+	})
+	require.NoError(t, err)
+
+	loadedPrograms, loadedMaps, err := client.LoadBpfFile(
+		"../../test-data/recoverydata.bpf.elf",
+		"partial@default",
+	)
+	if !assert.NoError(t, err) {
+		return
+	}
+
+	// A loaded program keeps its map alive after the map pin is removed.
+	missingMapPin := constdef.MAP_BPF_FS + "partial@default_ingress_map"
+	if !assert.NoError(t, os.Remove(missingMapPin)) {
+		closeBpfDataFDs(t, loadedPrograms, loadedMaps)
+		return
+	}
+	closeBpfDataFDs(t, loadedPrograms, loadedMaps)
+
+	recovered, err := client.RecoverAllBpfProgramsAndMaps()
+	defer closeBpfDataFDs(t, recovered, nil)
+
+	missingProgramPin := constdef.PROG_BPF_FS + "partial@default_handle_ingress"
+	if assert.Error(t, err) {
+		assert.Contains(t, err.Error(), "partial recovery")
+		assert.Contains(t, err.Error(), missingProgramPin)
+		assert.Contains(t, err.Error(), "no recovered maps for partial@default")
+	}
+	assert.NotContains(t, recovered, missingProgramPin)
+	assert.Equal(t, len(loadedPrograms)-1, len(recovered))
+
+	for pinPath, expected := range loadedPrograms {
+		if pinPath == missingProgramPin {
+			continue
+		}
+		actual, ok := recovered[pinPath]
+		if !assert.True(t, ok, "program %s without the missing map should be recovered", pinPath) {
+			continue
+		}
+		assert.NotZero(t, actual.Program.ProgFD)
+		assert.Equal(t, len(expected.Maps), len(actual.Maps))
+	}
+}
+
+// TestRecoverAllBpfProgramsAndMapsSkipsMapInNeitherList: a map in neither Config list is reported and its
+// program dropped.
+func TestRecoverAllBpfProgramsAndMapsSkipsMapInNeitherList(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("requires root to load and recover BPF objects")
+	}
+	if !assert.NoError(t, utils.Mount_bpf_fs()) {
+		return
+	}
+	defer func() {
+		assert.NoError(t, utils.Unmount_bpf_fs())
+	}()
+
+	clearTestGlobalMapCache()
+	defer clearTestGlobalMapCache()
+
+	loader, err := New(Config{
+		NamespacedMaps:  testNamespacedMaps,
+		GlobalMaps:      testGlobalMaps,
+		GlobalPinPrefix: testGlobalPinPrefix,
+	})
+	require.NoError(t, err)
+
+	loadedPrograms, loadedMaps, err := loader.LoadBpfFile(
+		"../../test-data/recoverydata.bpf.elf",
+		"neither@default",
+	)
+	if !assert.NoError(t, err) {
+		return
+	}
+	closeBpfDataFDs(t, loadedPrograms, loadedMaps)
+
+	// Config no longer classifies ingress_map.
+	client, err := New(Config{
+		NamespacedMaps:  []string{"unrelated_map"},
+		GlobalMaps:      testGlobalMaps,
+		GlobalPinPrefix: testGlobalPinPrefix,
+	})
+	require.NoError(t, err)
+
+	recovered, err := client.RecoverAllBpfProgramsAndMaps()
+	defer closeBpfDataFDs(t, recovered, nil)
+
+	missingProgPin := constdef.PROG_BPF_FS + "neither@default_handle_ingress"
+	if assert.Error(t, err) {
+		assert.True(t, errors.Is(err, ErrPartialRecovery))
+		assert.Contains(t, err.Error(), "is in neither NamespacedMaps nor GlobalMaps")
+	}
+	assert.NotContains(t, recovered, missingProgPin)
+	// The other programs have no associated maps and still recover.
+	assert.Contains(t, recovered, constdef.PROG_BPF_FS+"neither@default_conn_del")
+	assert.Contains(t, recovered, constdef.PROG_BPF_FS+"neither@default_sched_process_fork")
+}
+
+// TestRecoverAllBpfProgramsAndMapsSkipsGlobalProgPin: a global-shaped prog pin is skipped silently, not
+// counted as a partial-recovery error.
+func TestRecoverAllBpfProgramsAndMapsSkipsGlobalProgPin(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("requires root to load and recover BPF objects")
+	}
+	if !assert.NoError(t, utils.Mount_bpf_fs()) {
+		return
+	}
+	defer func() {
+		assert.NoError(t, utils.Unmount_bpf_fs())
+	}()
+
+	clearTestGlobalMapCache()
+	defer clearTestGlobalMapCache()
+
+	client, err := New(Config{
+		NamespacedMaps:  testNamespacedMaps,
+		GlobalMaps:      testGlobalMaps,
+		GlobalPinPrefix: testGlobalPinPrefix,
+	})
+	require.NoError(t, err)
+
+	// Using GlobalPinPrefix as the load prefix makes every pin look global.
+	loadedPrograms, loadedMaps, err := client.LoadBpfFile(
+		"../../test-data/recoverydata.bpf.elf",
+		testGlobalPinPrefix,
+	)
+	if !assert.NoError(t, err) {
+		return
+	}
+	closeBpfDataFDs(t, loadedPrograms, loadedMaps)
+
+	recovered, err := client.RecoverAllBpfProgramsAndMaps()
+	defer closeBpfDataFDs(t, recovered, nil)
+
+	assert.Empty(t, recovered, "every program pin is classified global and must be skipped")
+	if assert.Error(t, err) {
+		assert.True(t, errors.Is(err, ErrPartialRecovery))
+		for _, progName := range []string{"handle_ingress", "conn_del", "sched_process_fork"} {
+			assert.NotContains(t, err.Error(), progName,
+				"a global-classified prog pin must be skipped silently, not reported as a recovery error")
+		}
+	}
+}
+
+// TestRecoverAllBpfProgramsAndMapsSkipsProgInfoError: a GetProgFromPinPath failure skips that pin only.
+func TestRecoverAllBpfProgramsAndMapsSkipsProgInfoError(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("requires root to load and recover BPF objects")
+	}
+	if !assert.NoError(t, utils.Mount_bpf_fs()) {
+		return
+	}
+	defer func() {
+		assert.NoError(t, utils.Unmount_bpf_fs())
+	}()
+
+	clearTestGlobalMapCache()
+	defer clearTestGlobalMapCache()
+
+	loader, err := New(Config{
+		NamespacedMaps:  testNamespacedMaps,
+		GlobalMaps:      testGlobalMaps,
+		GlobalPinPrefix: testGlobalPinPrefix,
+	})
+	require.NoError(t, err)
+
+	loadedPrograms, loadedMaps, err := loader.LoadBpfFile(
+		"../../test-data/recoverydata.bpf.elf",
+		"proginfoerr@default",
+	)
+	if !assert.NoError(t, err) {
+		return
+	}
+	closeBpfDataFDs(t, loadedPrograms, loadedMaps)
+
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+	mockBpfProgAPI := mock_ebpf_progs.NewMockBpfProgAPIs(ctrl)
+	mockBpfProgAPI.EXPECT().GetProgFromPinPath(gomock.Any()).AnyTimes().DoAndReturn(
+		func(pinPath string) (ebpf_progs.BpfProgInfo, int, error) {
+			if strings.Contains(pinPath, "handle_ingress") {
+				return ebpf_progs.BpfProgInfo{}, -1, errors.New("injected proginfo error")
+			}
+			return (&ebpf_progs.BpfProgram{}).GetProgFromPinPath(pinPath)
+		},
+	)
+
+	client := &bpfSDKClient{
+		mapClassifier: mapClassifier{
+			namespacedMaps:  setOf(testNamespacedMaps),
+			globalMaps:      setOf(testGlobalMaps),
+			globalPinPrefix: testGlobalPinPrefix,
+		},
+		mapApi:  &ebpf_maps.BpfMap{},
+		progApi: mockBpfProgAPI,
+	}
+
+	recovered, err := client.RecoverAllBpfProgramsAndMaps()
+	defer closeBpfDataFDs(t, recovered, nil)
+
+	missingProgPin := constdef.PROG_BPF_FS + "proginfoerr@default_handle_ingress"
+	if assert.Error(t, err) {
+		assert.True(t, errors.Is(err, ErrPartialRecovery))
+		assert.Contains(t, err.Error(), "unable to get progInfo")
+	}
+	assert.NotContains(t, recovered, missingProgPin)
+	// The other programs still recover.
+	assert.Contains(t, recovered, constdef.PROG_BPF_FS+"proginfoerr@default_conn_del")
+	assert.Contains(t, recovered, constdef.PROG_BPF_FS+"proginfoerr@default_sched_process_fork")
+}
+
+// TestRecoverAllBpfProgramsAndMapsSkipsAssociatedMapsError: an associated-maps failure drops the program
+// and closes its FD.
+func TestRecoverAllBpfProgramsAndMapsSkipsAssociatedMapsError(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("requires root to load and recover BPF objects")
+	}
+	if !assert.NoError(t, utils.Mount_bpf_fs()) {
+		return
+	}
+	defer func() {
+		assert.NoError(t, utils.Unmount_bpf_fs())
+	}()
+
+	clearTestGlobalMapCache()
+	defer clearTestGlobalMapCache()
+
+	client, err := New(Config{
+		NamespacedMaps:  testNamespacedMaps,
+		GlobalMaps:      testGlobalMaps,
+		GlobalPinPrefix: testGlobalPinPrefix,
+	})
+	require.NoError(t, err)
+
+	loadedPrograms, loadedMaps, err := client.LoadBpfFile(
+		"../../test-data/recoverydata.bpf.elf",
+		"assocmaperr@default",
+	)
+	if !assert.NoError(t, err) {
+		return
+	}
+	closeBpfDataFDs(t, loadedPrograms, loadedMaps)
+
+	orig := getMapInfoFromProgInfo
+	t.Cleanup(func() { getMapInfoFromProgInfo = orig })
+	getMapInfoFromProgInfo = func(progFD int, numMaps uint32) ([]ebpf_maps.BpfMapInfo, []int, error) {
+		return nil, nil, errors.New("injected associated-maps error")
+	}
+
+	before := openFDCount(t)
+
+	recovered, err := client.RecoverAllBpfProgramsAndMaps()
+	defer closeBpfDataFDs(t, recovered, nil)
+
+	// Only handle_ingress has an associated map.
+	missingProgPin := constdef.PROG_BPF_FS + "assocmaperr@default_handle_ingress"
+	if assert.Error(t, err) {
+		assert.True(t, errors.Is(err, ErrPartialRecovery))
+		assert.Contains(t, err.Error(), "unable to get associated maps")
+	}
+	assert.NotContains(t, recovered, missingProgPin)
+	assert.Contains(t, recovered, constdef.PROG_BPF_FS+"assocmaperr@default_conn_del")
+	assert.Contains(t, recovered, constdef.PROG_BPF_FS+"assocmaperr@default_sched_process_fork")
+
+	// The dropped program's FD must be closed.
+	after := openFDCount(t)
+	owned := 0
+	for _, data := range recovered {
+		if data.Program.ProgFD > 0 {
+			owned++
+		}
+		for _, m := range data.Maps {
+			if m.MapFD > 0 {
+				owned++
+			}
+		}
+	}
+	assert.LessOrEqual(t, after, before+owned,
+		"dropped program FD must be closed: before=%d after=%d owned-by-result=%d", before, after, owned)
+}
+
+// TestRecoverAllBpfProgramsAndMapsFailsWhenBpfFsNotMounted: a non-bpffs mount fails fast.
+func TestRecoverAllBpfProgramsAndMapsFailsWhenBpfFsNotMounted(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("requires root to mount tmpfs over /sys/fs/bpf")
+	}
+	require.NoError(t, unix.Mount("tmpfs", constdef.BPF_DIR_MNT, "tmpfs", 0, ""))
+	defer func() {
+		assert.NoError(t, unix.Unmount(constdef.BPF_DIR_MNT, 0))
+	}()
+
+	client, err := New(Config{
+		NamespacedMaps:  testNamespacedMaps,
+		GlobalMaps:      testGlobalMaps,
+		GlobalPinPrefix: testGlobalPinPrefix,
+	})
+	require.NoError(t, err)
+
+	recovered, err := client.RecoverAllBpfProgramsAndMaps()
+	assert.Nil(t, recovered)
+	assert.ErrorContains(t, err, "please make sure it is mounted")
+}
+
+// TestRecoverAllBpfProgramsAndMapsWithFreshMountRecoversNothing: absent maps/programs directories give an
+// empty result and no error.
+func TestRecoverAllBpfProgramsAndMapsWithFreshMountRecoversNothing(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("requires root to mount bpffs")
+	}
+	if !assert.NoError(t, utils.Mount_bpf_fs()) {
+		return
+	}
+	defer func() {
+		assert.NoError(t, utils.Unmount_bpf_fs())
+	}()
+
+	if _, err := os.Stat(constdef.MAP_BPF_FS); err == nil {
+		t.Skip("test requires a fresh bpffs mount with no maps/programs directories")
+	} else if !os.IsNotExist(err) {
+		require.NoError(t, err)
+	}
+	if _, err := os.Stat(constdef.PROG_BPF_FS); err == nil {
+		t.Skip("test requires a fresh bpffs mount with no maps/programs directories")
+	} else if !os.IsNotExist(err) {
+		require.NoError(t, err)
+	}
+
+	client, err := New(Config{
+		NamespacedMaps:  testNamespacedMaps,
+		GlobalMaps:      testGlobalMaps,
+		GlobalPinPrefix: testGlobalPinPrefix,
+	})
+	require.NoError(t, err)
+
+	recovered, err := client.RecoverAllBpfProgramsAndMaps()
+	require.NoError(t, err)
+	assert.Empty(t, recovered)
+}
+
+// TestRecoverAllBpfProgramsAndMapsSkipsMapFDFromIDError: a failed FD lookup skips the map and drops
+// dependent programs under ErrPartialRecovery.
+func TestRecoverAllBpfProgramsAndMapsSkipsMapFDFromIDError(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("requires root to load and recover BPF objects")
+	}
+	if !assert.NoError(t, utils.Mount_bpf_fs()) {
+		return
+	}
+	defer func() {
+		assert.NoError(t, utils.Unmount_bpf_fs())
+	}()
+
+	clearTestGlobalMapCache()
+	defer clearTestGlobalMapCache()
+
+	client, err := New(Config{
+		NamespacedMaps:  testNamespacedMaps,
+		GlobalMaps:      testGlobalMaps,
+		GlobalPinPrefix: testGlobalPinPrefix,
+	})
+	require.NoError(t, err)
+
+	loadedPrograms, loadedMaps, err := client.LoadBpfFile(
+		"../../test-data/recoverydata.bpf.elf",
+		"fdfromiderr@default",
+	)
+	if !assert.NoError(t, err) {
+		return
+	}
+	closeBpfDataFDs(t, loadedPrograms, loadedMaps)
+
+	orig := mapFDFromID
+	t.Cleanup(func() { mapFDFromID = orig })
+	mapFDFromID = func(id int) (int, error) {
+		return -1, errors.New("injected FD lookup error")
+	}
+
+	recovered, err := client.RecoverAllBpfProgramsAndMaps()
+	defer closeBpfDataFDs(t, recovered, nil)
+
+	missingProgramPin := constdef.PROG_BPF_FS + "fdfromiderr@default_handle_ingress"
+	if assert.Error(t, err) {
+		assert.True(t, errors.Is(err, ErrPartialRecovery))
+		assert.Contains(t, err.Error(), "unable to get FD from ID")
+		assert.Contains(t, err.Error(), "no recovered maps for fdfromiderr@default")
+	}
+	assert.NotContains(t, recovered, missingProgramPin)
+}
+
+func TestGetAllBpfProgramsAndMapsOmitsMissingMapID(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("requires root to load and list BPF objects")
+	}
+	if !assert.NoError(t, utils.Mount_bpf_fs()) {
+		return
+	}
+	defer func() {
+		assert.NoError(t, utils.Unmount_bpf_fs())
+	}()
+
+	clearTestGlobalMapCache()
+	defer clearTestGlobalMapCache()
+
+	// Second fixture keeps the workload in mapPodSelector after ingress_map is removed.
+	namespacedMaps := append([]string(nil), testNamespacedMaps...)
+	namespacedMaps = append(namespacedMaps, "test_events")
+	client, err := New(Config{
+		NamespacedMaps:  namespacedMaps,
+		GlobalMaps:      testGlobalMaps,
+		GlobalPinPrefix: testGlobalPinPrefix,
+	})
+	require.NoError(t, err)
+
+	const workload = "partial-listing@default"
+	loadedPrograms, loadedMaps, err := client.LoadBpfFile(
+		"../../test-data/recoverydata.bpf.elf",
+		workload,
+	)
+	if !assert.NoError(t, err) {
+		return
+	}
+
+	supportPrograms, supportMaps, err := client.LoadBpfFile(
+		"../../test-data/ring_buffer.bpf.elf",
+		workload,
+	)
+	if !assert.NoError(t, err) {
+		closeBpfDataFDs(t, loadedPrograms, loadedMaps)
+		return
+	}
+
+	missingMap, ok := loadedMaps["ingress_map"]
+	if !assert.True(t, ok, "fixture should load ingress_map") {
+		closeBpfDataFDs(t, loadedPrograms, loadedMaps)
+		closeBpfDataFDs(t, supportPrograms, supportMaps)
+		return
+	}
+	missingMapPin := constdef.MAP_BPF_FS + workload + "_ingress_map"
+	if !assert.NoError(t, os.Remove(missingMapPin)) {
+		closeBpfDataFDs(t, loadedPrograms, loadedMaps)
+		closeBpfDataFDs(t, supportPrograms, supportMaps)
+		return
+	}
+	closeBpfDataFDs(t, loadedPrograms, loadedMaps)
+	closeBpfDataFDs(t, supportPrograms, supportMaps)
+
+	listed, err := client.GetAllBpfProgramsAndMaps()
+	if assert.Error(t, err) {
+		assert.True(t, errors.Is(err, ErrPartialRecovery),
+			"a partial listing must wrap ErrPartialRecovery, got %v", err)
+		assert.Contains(t, err.Error(), fmt.Sprintf("map ID %d", missingMap.MapID))
+	}
+
+	missingMapProgramPin := constdef.PROG_BPF_FS + workload + "_handle_ingress"
+	missingMapProgram, ok := listed[missingMapProgramPin]
+	if assert.True(t, ok, "program should remain listed when one associated map pin is missing") {
+		assert.NotContains(t, missingMapProgram.Maps, "",
+			"an unresolved map ID must not be inserted under an empty name")
+		assert.NotContains(t, missingMapProgram.Maps, "ingress_map")
+	}
+
+	// The workload has recovered maps, just not the one this program references.
+	supportProgramPin := constdef.PROG_BPF_FS + workload + "_conn_insert"
+	if supportProgram, ok := listed[supportProgramPin]; assert.True(t, ok) {
+		assert.Contains(t, supportProgram.Maps, "test_events")
+	}
+}
+
+// TestGetAllBpfProgramsAndMapsSkipsNamespaceWithNoMaps: no recovered maps for the workload; the program
+// stays listed with the unresolved map omitted.
+func TestGetAllBpfProgramsAndMapsSkipsNamespaceWithNoMaps(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("requires root to load and list BPF objects")
+	}
+	if !assert.NoError(t, utils.Mount_bpf_fs()) {
+		return
+	}
+	defer func() {
+		assert.NoError(t, utils.Unmount_bpf_fs())
+	}()
+
+	clearTestGlobalMapCache()
+	defer clearTestGlobalMapCache()
+
+	client, err := New(Config{
+		NamespacedMaps:  testNamespacedMaps,
+		GlobalMaps:      testGlobalMaps,
+		GlobalPinPrefix: testGlobalPinPrefix,
+	})
+	require.NoError(t, err)
+
+	const workload = "nonamespace@default"
+	loadedPrograms, loadedMaps, err := client.LoadBpfFile(
+		"../../test-data/tc.subprog.bpf.elf",
+		workload,
+	)
+	if !assert.NoError(t, err) {
+		return
+	}
+
+	// Its only map is removed, so the namespace has no entry at all.
+	missingMapPin := constdef.MAP_BPF_FS + workload + "_aws_conntrack_map"
+	if !assert.NoError(t, os.Remove(missingMapPin)) {
+		closeBpfDataFDs(t, loadedPrograms, loadedMaps)
+		return
+	}
+	closeBpfDataFDs(t, loadedPrograms, loadedMaps)
+
+	listed, err := client.GetAllBpfProgramsAndMaps()
+	if assert.Error(t, err) {
+		assert.True(t, errors.Is(err, ErrPartialRecovery))
+		assert.Contains(t, err.Error(), "no recovered maps for "+workload)
+	}
+
+	var progPin string
+	for pin := range loadedPrograms {
+		progPin = pin
+	}
+	listedProgram, ok := listed[progPin]
+	if assert.True(t, ok, "program must remain listed even though its namespace has no recovered maps") {
+		assert.Empty(t, listedProgram.Maps)
+	}
+}
+
+// TestGetAllBpfProgramsAndMapsClosesFDForProgramWithNoMaps: the prog FD is closed even with NrMapIDs == 0.
+func TestGetAllBpfProgramsAndMapsClosesFDForProgramWithNoMaps(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("requires root to load and list BPF objects")
+	}
+	if !assert.NoError(t, utils.Mount_bpf_fs()) {
+		return
+	}
+	defer func() {
+		assert.NoError(t, utils.Unmount_bpf_fs())
+	}()
+
+	client, err := New(Config{
+		NamespacedMaps:  testNamespacedMaps,
+		GlobalMaps:      testGlobalMaps,
+		GlobalPinPrefix: testGlobalPinPrefix,
+	})
+	require.NoError(t, err)
+
+	loadedPrograms, loadedMaps, err := client.LoadBpfFile(
+		"../../test-data/tc.bpf.elf",
+		"nomaps@default",
+	)
+	if !assert.NoError(t, err) {
+		return
+	}
+	closeBpfDataFDs(t, loadedPrograms, loadedMaps)
+
+	before := openFDCount(t)
+
+	listed, err := client.GetAllBpfProgramsAndMaps()
+	assert.NoError(t, err)
+	defer closeBpfDataFDs(t, listed, nil)
+
+	after := openFDCount(t)
+	assert.Equal(t, before, after, "listing a program with no associated maps must not leak its FD")
+	assert.Len(t, listed, len(loadedPrograms))
+}
+
+// TestGetAllBpfProgramsAndMapsFailsWhenBpfFsNotMounted: a non-bpffs mount fails fast.
+func TestGetAllBpfProgramsAndMapsFailsWhenBpfFsNotMounted(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("requires root to mount tmpfs over /sys/fs/bpf")
+	}
+	require.NoError(t, unix.Mount("tmpfs", constdef.BPF_DIR_MNT, "tmpfs", 0, ""))
+	defer func() {
+		assert.NoError(t, unix.Unmount(constdef.BPF_DIR_MNT, 0))
+	}()
+
+	client, err := New(Config{
+		NamespacedMaps:  testNamespacedMaps,
+		GlobalMaps:      testGlobalMaps,
+		GlobalPinPrefix: testGlobalPinPrefix,
+	})
+	require.NoError(t, err)
+
+	listed, err := client.GetAllBpfProgramsAndMaps()
+	assert.Nil(t, listed)
+	assert.ErrorContains(t, err, "please make sure it is mounted")
+}
+
+// TestGetAllBpfProgramsAndMapsWithFreshMountListsNothing: absent maps/programs directories list nothing.
+func TestGetAllBpfProgramsAndMapsWithFreshMountListsNothing(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("requires root to mount bpffs")
+	}
+	if !assert.NoError(t, utils.Mount_bpf_fs()) {
+		return
+	}
+	defer func() {
+		assert.NoError(t, utils.Unmount_bpf_fs())
+	}()
+
+	if _, err := os.Stat(constdef.MAP_BPF_FS); err == nil {
+		t.Skip("test requires a fresh bpffs mount with no maps/programs directories")
+	} else if !os.IsNotExist(err) {
+		require.NoError(t, err)
+	}
+	if _, err := os.Stat(constdef.PROG_BPF_FS); err == nil {
+		t.Skip("test requires a fresh bpffs mount with no maps/programs directories")
+	} else if !os.IsNotExist(err) {
+		require.NoError(t, err)
+	}
+
+	client, err := New(Config{
+		NamespacedMaps:  testNamespacedMaps,
+		GlobalMaps:      testGlobalMaps,
+		GlobalPinPrefix: testGlobalPinPrefix,
+	})
+	require.NoError(t, err)
+
+	listed, err := client.GetAllBpfProgramsAndMaps()
+	require.NoError(t, err)
+	assert.Empty(t, listed)
+}
+
 func TestGetMapNameFromBPFPinPath(t *testing.T) {
 	type args struct {
 		pinPath string
@@ -658,24 +2102,147 @@ func TestGetMapNameFromBPFPinPath(t *testing.T) {
 		{
 			name: "Ingress Map Pinpath",
 			args: args{
-				pinPath: "/sys/fs/bpf/globals/aws/maps/hello-udp-748dc8d996-default_ingress_map",
+				pinPath: "/sys/fs/bpf/globals/aws/maps/hello-udp-748dc8d996@default_ingress_map",
 			},
-			want: [2]string{"ingress_map", "hello-udp-748dc8d996-default"},
+			want: [2]string{"ingress_map", "hello-udp-748dc8d996@default"},
 		},
 		{
 			name: "Egress Map Pinpath",
 			args: args{
-				pinPath: "/sys/fs/bpf/globals/aws/maps/hello-udp-748dc8d996-default_egress_map",
+				pinPath: "/sys/fs/bpf/globals/aws/maps/hello-udp-748dc8d996@default_egress_map",
 			},
-			want: [2]string{"egress_map", "hello-udp-748dc8d996-default"},
+			want: [2]string{"egress_map", "hello-udp-748dc8d996@default"},
+		},
+		{
+			// Boundary is the first "_" after the "@".
+			name: "Multi segment map name",
+			args: args{
+				pinPath: "/sys/fs/bpf/globals/aws/maps/hello-udp-748dc8d996@default_ingress_pod_state_map",
+			},
+			want: [2]string{"ingress_pod_state_map", "hello-udp-748dc8d996@default"},
+		},
+		{
+			name: "Cluster policy map name",
+			args: args{
+				pinPath: "/sys/fs/bpf/globals/aws/maps/hello-udp-748dc8d996@default_cp_egress_map",
+			},
+			want: [2]string{"cp_egress_map", "hello-udp-748dc8d996@default"},
+		},
+		{
+			// Regression: dotted pod names put underscores in the identifier.
+			name: "Pod identifier containing underscores",
+			args: args{
+				pinPath: "/sys/fs/bpf/globals/aws/maps/my-app-1_2_3-abc1234-up-2026_01_0001@default_cp_egress_map",
+			},
+			want: [2]string{"cp_egress_map", "my-app-1_2_3-abc1234-up-2026_01_0001@default"},
+		},
+		{
+			name: "Global conntrack map",
+			args: args{
+				pinPath: "/sys/fs/bpf/globals/aws/maps/global_aws_conntrack_map",
+			},
+			want: [2]string{"aws_conntrack_map", "aws_conntrack_map"},
+		},
+		{
+			name: "Global policy events map",
+			args: args{
+				pinPath: "/sys/fs/bpf/globals/aws/maps/global_policy_events",
+			},
+			want: [2]string{"policy_events", "policy_events"},
+		},
+		{
+			// A namespace named "global" is not a global pin.
+			name: "Namespace named global",
+			args: args{
+				pinPath: "/sys/fs/bpf/globals/aws/maps/hello-udp-748dc8d996@global_ingress_map",
+			},
+			want: [2]string{"ingress_map", "hello-udp-748dc8d996@global"},
+		},
+		{
+			// Unmigrated legacy pin: ambiguous, so neither value is returned.
+			name: "Legacy pin format is not guessed at",
+			args: args{
+				pinPath: "/sys/fs/bpf/globals/aws/maps/hello-udp-748dc8d996-default_ingress_map",
+			},
+			want: [2]string{"", ""},
+		},
+		{
+			// Legacy pin with namespace "global" is not a global pin.
+			name: "Legacy pin with namespace named global",
+			args: args{
+				pinPath: "/sys/fs/bpf/globals/aws/maps/hello-udp-748dc8d996-global_ingress_map",
+			},
+			want: [2]string{"", ""},
+		},
+		{
+			// Legacy pin for a pod named "global.abc" is not a global pin.
+			name: "Legacy pin for a pod named global.abc",
+			args: args{
+				pinPath: "/sys/fs/bpf/globals/aws/maps/global_abc-default_ingress_map",
+			},
+			want: [2]string{"", ""},
+		},
+		{
+			// Same pod, migrated.
+			name: "Migrated pin for a pod named global.abc",
+			args: args{
+				pinPath: "/sys/fs/bpf/globals/aws/maps/global_abc@default_ingress_map",
+			},
+			want: [2]string{"ingress_map", "global_abc@default"},
+		},
+		{
+			name: "No separator at all",
+			args: args{
+				pinPath: "/sys/fs/bpf/globals/aws/maps/garbage",
+			},
+			want: [2]string{"", ""},
+		},
+		{
+			// No pod name.
+			name: "Empty pod name",
+			args: args{
+				pinPath: "/sys/fs/bpf/globals/aws/maps/@default_ingress_map",
+			},
+			want: [2]string{"", ""},
+		},
+		{
+			// Empty namespace.
+			name: "Empty namespace",
+			args: args{
+				pinPath: "/sys/fs/bpf/globals/aws/maps/hello-udp-748dc8d996@_ingress_map",
+			},
+			want: [2]string{"", ""},
+		},
+		{
+			// Empty map name.
+			name: "Empty map name",
+			args: args{
+				pinPath: "/sys/fs/bpf/globals/aws/maps/hello-udp-748dc8d996@default_",
+			},
+			want: [2]string{"", ""},
+		},
+		{
+			name: "Empty pod name and namespace",
+			args: args{
+				pinPath: "/sys/fs/bpf/globals/aws/maps/@_ingress_map",
+			},
+			want: [2]string{"", ""},
 		},
 	}
-	client := New(Config{NamespacedMaps: testNamespacedMaps}).(*bpfSDKClient)
+	clientIface, err := New(Config{NamespacedMaps: testNamespacedMaps, GlobalMaps: testGlobalMaps, GlobalPinPrefix: testGlobalPinPrefix})
+	require.NoError(t, err)
+	client := clientIface.(*bpfSDKClient)
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got1, got2 := client.GetMapNameFromBPFPinPath(tt.args.pinPath)
+			got1, got2, err := client.GetMapNameFromBPFPinPath(tt.args.pinPath)
 			assert.Equal(t, tt.want[0], got1)
 			assert.Equal(t, tt.want[1], got2)
+			// Empty name implies a non-nil error.
+			if tt.want[0] == "" {
+				assert.Error(t, err, "an unparseable pin must report why")
+			} else {
+				assert.NoError(t, err)
+			}
 		})
 	}
 }
@@ -693,58 +2260,350 @@ func TestMapGlobal(t *testing.T) {
 		{
 			name: "Ingress Map",
 			args: args{
-				pinPath: "/sys/fs/bpf/globals/aws/maps/hello-udp-748dc8d996-default_ingress_map",
+				pinPath: "/sys/fs/bpf/globals/aws/maps/hello-udp-748dc8d996@default_ingress_map",
 			},
 			want: false,
 		},
 		{
 			name: "Egress Map",
 			args: args{
-				pinPath: "/sys/fs/bpf/globals/aws/maps/hello-udp-748dc8d996-default_egress_map",
+				pinPath: "/sys/fs/bpf/globals/aws/maps/hello-udp-748dc8d996@default_egress_map",
 			},
 			want: false,
 		},
 		{
-			name: "Global",
+			name: "Global conntrack map",
 			args: args{
-				pinPath: "/sys/fs/bpf/globals/aws/maps/test_global",
+				pinPath: "/sys/fs/bpf/globals/aws/maps/global_aws_conntrack_map",
+			},
+			want: true,
+		},
+		{
+			// An unparseable pin is neither namespaced nor global.
+			name: "Unparseable pin is not global",
+			args: args{
+				pinPath: "/sys/fs/bpf/globals/aws/maps/hello-udp-748dc8d996-default_ingress_map",
+			},
+			want: false,
+		},
+		{
+			// Global prefix, but the name is in neither list.
+			name: "Global prefix with an unconfigured map name is not global",
+			args: args{
+				pinPath: "/sys/fs/bpf/globals/aws/maps/global_unknown_map",
+			},
+			want: false,
+		},
+		{
+			// Pre-existing: classification ignores the identifier, so a per-pod pin with a global map name is global.
+			name: "Per-pod pin with a global map name is reported global (identifier is ignored)",
+			args: args{
+				pinPath: "/sys/fs/bpf/globals/aws/maps/pod-abc@default_policy_events",
 			},
 			want: true,
 		},
 	}
-	client := New(Config{NamespacedMaps: testNamespacedMaps}).(*bpfSDKClient)
+	clientIface, err := New(Config{NamespacedMaps: testNamespacedMaps, GlobalMaps: testGlobalMaps, GlobalPinPrefix: testGlobalPinPrefix})
+	require.NoError(t, err)
+	client := clientIface.(*bpfSDKClient)
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got := client.IsMapGlobal(tt.args.pinPath)
-			assert.Equal(t, tt.want, got)
+			// Same steps as RecoverGlobalMaps: parse, then classify by name.
+			mapName, _, err := client.GetMapNameFromBPFPinPath(tt.args.pinPath)
+			if tt.want {
+				require.NoError(t, err, "a pin classified global must parse")
+			}
+			assert.Equal(t, tt.want, err == nil && client.isGlobalMap(mapName))
 		})
 	}
 }
 
-func TestMapClassifier(t *testing.T) {
-	mc := mapClassifier{
-		namespacedMaps: map[string]struct{}{
-			"ingress_map": {},
-			"egress_map":  {},
+func TestGetProgIdentifierFromBPFPinPath(t *testing.T) {
+	tests := []struct {
+		name           string
+		pinPath        string
+		wantIdentifier string
+		wantProgName   string
+		wantGlobal     bool
+	}{
+		{
+			name:           "Ingress prog",
+			pinPath:        "/sys/fs/bpf/globals/aws/programs/hello-udp-748dc8d996@default_handle_ingress",
+			wantIdentifier: "hello-udp-748dc8d996@default",
+			wantProgName:   "handle_ingress",
+		},
+		{
+			name:           "Egress prog",
+			pinPath:        "/sys/fs/bpf/globals/aws/programs/hello-udp-748dc8d996@default_handle_egress",
+			wantIdentifier: "hello-udp-748dc8d996@default",
+			wantProgName:   "handle_egress",
+		},
+		{
+			// Regression: identifier with underscores from a dotted pod name.
+			name:           "Pod identifier containing underscores",
+			pinPath:        "/sys/fs/bpf/globals/aws/programs/my-app-1_2_3-abc1234-up-2026_01_0001@default_handle_ingress",
+			wantIdentifier: "my-app-1_2_3-abc1234-up-2026_01_0001@default",
+			wantProgName:   "handle_ingress",
+		},
+		{
+			// Pod "global.abcd": the "@" distinguishes it from a node-wide pin.
+			name:           "Pod whose name starts with global prefix is still a pod",
+			pinPath:        "/sys/fs/bpf/globals/aws/programs/global_abcd@default_handle_ingress",
+			wantIdentifier: "global_abcd@default",
+			wantProgName:   "handle_ingress",
+		},
+		{
+			// Legacy "-" format with underscores must not parse as "@".
+			name:    "Legacy format with underscores in identifier",
+			pinPath: "/sys/fs/bpf/globals/aws/programs/ylinux_app-75f4596489-k8s-omega-aws--nonprod-omega--test_handle_ingress",
+		},
+		{
+			name:         "Global prog is reported as global",
+			pinPath:      "/sys/fs/bpf/globals/aws/programs/global_handle_events",
+			wantProgName: "handle_events",
+			wantGlobal:   true,
+		},
+		{
+			name:           "Namespace named global is not a global prog",
+			pinPath:        "/sys/fs/bpf/globals/aws/programs/hello-udp-748dc8d996@global_handle_ingress",
+			wantIdentifier: "hello-udp-748dc8d996@global",
+			wantProgName:   "handle_ingress",
+		},
+		{
+			name:           "Legacy pin format is not guessed at",
+			pinPath:        "/sys/fs/bpf/globals/aws/programs/hello-udp-748dc8d996-default_handle_ingress",
+			wantIdentifier: "",
+			wantProgName:   "",
+			wantGlobal:     false,
+		},
+		{
+			// Must not panic.
+			name:           "No separator at all",
+			pinPath:        "/sys/fs/bpf/globals/aws/programs/garbage",
+			wantIdentifier: "",
+			wantProgName:   "",
+			wantGlobal:     false,
+		},
+		{
+			// No prog name after the "@".
+			name:           "Identifier with no prog name after the namespace",
+			pinPath:        "/sys/fs/bpf/globals/aws/programs/hello-udp-748dc8d996@default",
+			wantIdentifier: "",
+			wantProgName:   "",
+			wantGlobal:     false,
+		},
+		{
+			// Known limitation: a legacy pin for a pod named with the global prefix is classified global and skipped.
+			name:           "Legacy pin for a pod named global.foo is classified global",
+			pinPath:        "/sys/fs/bpf/globals/aws/programs/global_foo-default_handle_ingress",
+			wantIdentifier: "",
+			wantProgName:   "foo-default_handle_ingress",
+			wantGlobal:     true,
+		},
+		{
+			// Only the basename matters.
+			name:           "Unexpected path depth",
+			pinPath:        "/tmp/hello-udp-748dc8d996@default_handle_ingress",
+			wantIdentifier: "hello-udp-748dc8d996@default",
+			wantProgName:   "handle_ingress",
+		},
+		{
+			// The prog name is not validated.
+			name:           "Unrecognized prog name suffix still parsed",
+			pinPath:        "/sys/fs/bpf/globals/aws/programs/hello-udp-748dc8d996@default_handle_unknown",
+			wantIdentifier: "hello-udp-748dc8d996@default",
+			wantProgName:   "handle_unknown",
+		},
+		{
+			// No pod name.
+			name:    "Empty pod name",
+			pinPath: "/sys/fs/bpf/globals/aws/programs/@default_handle_ingress",
+		},
+		{
+			// Empty namespace.
+			name:    "Empty namespace",
+			pinPath: "/sys/fs/bpf/globals/aws/programs/hello-udp-748dc8d996@_handle_ingress",
+		},
+		{
+			// Empty prog name.
+			name:    "Empty prog name",
+			pinPath: "/sys/fs/bpf/globals/aws/programs/hello-udp-748dc8d996@default_",
+		},
+		{
+			// A bare global prefix is unrecognized, not a global prog.
+			name:    "Global prefix with empty prog name is not global",
+			pinPath: "/sys/fs/bpf/globals/aws/programs/global_",
 		},
 	}
 
+	clientIface, err := New(Config{NamespacedMaps: testNamespacedMaps, GlobalMaps: testGlobalMaps, GlobalPinPrefix: testGlobalPinPrefix})
+	require.NoError(t, err)
+	client := clientIface.(*bpfSDKClient)
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			gotIdentifier, gotProgName, gotGlobal, err := client.GetProgIdentifierFromBPFPinPath(tt.pinPath)
+			assert.Equal(t, tt.wantIdentifier, gotIdentifier)
+			assert.Equal(t, tt.wantProgName, gotProgName)
+			assert.Equal(t, tt.wantGlobal, gotGlobal)
+			// Unparseable pins must return an error.
+			if tt.wantIdentifier == "" && !tt.wantGlobal {
+				assert.Error(t, err, "an unparseable pin must report why")
+			} else {
+				assert.NoError(t, err)
+			}
+		})
+	}
+}
+
+// TestNewRejectsInvalidConfig: Configs that cannot classify their pins are rejected at construction.
+func TestNewRejectsInvalidConfig(t *testing.T) {
+	tests := []struct {
+		name    string
+		cfg     Config
+		wantErr string
+	}{
+		{
+			// A name may be in only one list.
+			name: "map in both NamespacedMaps and GlobalMaps",
+			cfg: Config{
+				NamespacedMaps:  []string{"ingress_map", "policy_events"},
+				GlobalMaps:      []string{"policy_events"},
+				GlobalPinPrefix: testGlobalPinPrefix,
+			},
+			wantErr: `"policy_events" is in both`,
+		},
+		{
+			// GlobalMaps without a prefix can never match.
+			name: "GlobalMaps set with no GlobalPinPrefix",
+			cfg: Config{
+				NamespacedMaps: testNamespacedMaps,
+				GlobalMaps:     testGlobalMaps,
+			},
+			wantErr: "GlobalPinPrefix is empty",
+		},
+		{
+			name: "fully configured",
+			cfg: Config{
+				NamespacedMaps:  testNamespacedMaps,
+				GlobalMaps:      testGlobalMaps,
+				GlobalPinPrefix: testGlobalPinPrefix,
+			},
+		},
+		{
+			// Both lists are required, so an empty Config is rejected.
+			name:    "empty config",
+			cfg:     Config{},
+			wantErr: "both NamespacedMaps and GlobalMaps are required",
+		},
+		{
+			// Without GlobalMaps no pin is recognized as global.
+			name: "GlobalPinPrefix set with no GlobalMaps",
+			cfg: Config{
+				NamespacedMaps:  testNamespacedMaps,
+				GlobalPinPrefix: testGlobalPinPrefix,
+			},
+			wantErr: "both NamespacedMaps and GlobalMaps are required",
+		},
+		{
+			// Pre-GlobalMaps Config shape; same hazard.
+			name:    "namespaced maps only",
+			cfg:     Config{NamespacedMaps: testNamespacedMaps},
+			wantErr: "both NamespacedMaps and GlobalMaps are required",
+		},
+		{
+			// Mirror case: no NamespacedMaps.
+			name:    "global maps only",
+			cfg:     Config{GlobalMaps: testGlobalMaps, GlobalPinPrefix: testGlobalPinPrefix},
+			wantErr: "both NamespacedMaps and GlobalMaps are required",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			client, err := New(tt.cfg)
+			if tt.wantErr != "" {
+				require.Error(t, err)
+				assert.Contains(t, err.Error(), tt.wantErr)
+				// A rejected Config must not return a usable client.
+				assert.Nil(t, client)
+				return
+			}
+			require.NoError(t, err)
+			assert.NotNil(t, client)
+		})
+	}
+}
+
+// TestNewBuildsClassifierFromConfig: an accepted Config reaches the classifier.
+func TestNewBuildsClassifierFromConfig(t *testing.T) {
+	clientIface, err := New(Config{
+		NamespacedMaps:  testNamespacedMaps,
+		GlobalMaps:      testGlobalMaps,
+		GlobalPinPrefix: testGlobalPinPrefix,
+	})
+	require.NoError(t, err)
+	mc := clientIface.(*bpfSDKClient).mapClassifier
+
+	assert.Equal(t, testGlobalPinPrefix, mc.globalPinPrefix)
+	assert.Equal(t, setOf(testNamespacedMaps), mc.namespacedMaps)
+	assert.Equal(t, setOf(testGlobalMaps), mc.globalMaps)
+
+	// Check both axes through exported behaviour.
+	assert.True(t, mc.isGlobalMap("policy_events"))
+	assert.False(t, mc.isGlobalMap("ingress_map"))
 	assert.True(t, mc.isNamespacedMap("ingress_map"))
 	assert.False(t, mc.isNamespacedMap("policy_events"))
+}
 
-	name, ns := mc.GetMapNameFromBPFPinPath("/sys/fs/bpf/globals/aws/maps/pod-abc-default_ingress_map")
+func TestMapClassifier(t *testing.T) {
+	// Build the classifier the way New does.
+	mcIface, err := New(Config{
+		NamespacedMaps:  testNamespacedMaps,
+		GlobalMaps:      testGlobalMaps,
+		GlobalPinPrefix: testGlobalPinPrefix,
+	})
+	require.NoError(t, err)
+	mc := mcIface.(*bpfSDKClient).mapClassifier
+
+	name, ns, err := mc.GetMapNameFromBPFPinPath("/sys/fs/bpf/globals/aws/maps/pod-abc@default_ingress_map")
+	assert.NoError(t, err)
 	assert.Equal(t, "ingress_map", name)
-	assert.Equal(t, "pod-abc-default", ns)
+	assert.Equal(t, "pod-abc@default", ns)
 
-	name, ns = mc.GetMapNameFromBPFPinPath("/sys/fs/bpf/globals/aws/maps/global_policy_events")
+	name, ns, err = mc.GetMapNameFromBPFPinPath("/sys/fs/bpf/globals/aws/maps/global_policy_events")
+	assert.NoError(t, err)
 	assert.Equal(t, "policy_events", name)
 	assert.Equal(t, "policy_events", ns)
 
-	assert.False(t, mc.IsMapGlobal("/sys/fs/bpf/globals/aws/maps/pod-abc-default_ingress_map"))
-	assert.True(t, mc.IsMapGlobal("/sys/fs/bpf/globals/aws/maps/global_policy_events"))
+	// No "_" after the "@": unparseable.
+	name, ns, err = mc.GetMapNameFromBPFPinPath("/sys/fs/bpf/globals/aws/maps/pod-abc@default")
+	assert.Empty(t, name, "a pin with no map name after the namespace must not parse")
+	assert.Empty(t, ns)
+	if assert.Error(t, err) {
+		assert.Contains(t, err.Error(), "no map name after the namespace",
+			"the error should name the specific defect, not just 'unparseable'")
+	}
 
-	empty := mapClassifier{namespacedMaps: map[string]struct{}{}}
-	assert.True(t, empty.IsMapGlobal("/sys/fs/bpf/globals/aws/maps/pod-abc-default_ingress_map"))
+	// Built directly: New rejects an unset GlobalPinPrefix, but the parser behaviour must stay pinned.
+	noPrefix := mapClassifier{
+		namespacedMaps:  setOf(testNamespacedMaps),
+		globalMaps:      setOf(testGlobalMaps),
+		globalPinPrefix: "",
+	}
+	name, _, err = noPrefix.GetMapNameFromBPFPinPath("/sys/fs/bpf/globals/aws/maps/global_policy_events")
+	assert.Empty(t, name, "global pin must not parse when GlobalPinPrefix is unset")
+	assert.Error(t, err)
+	assert.False(t, noPrefix.isGlobalMap(name))
+
+	// Prefix set but no global maps; built directly for the same reason.
+	noGlobals := mapClassifier{
+		namespacedMaps:  setOf(testNamespacedMaps),
+		globalPinPrefix: testGlobalPinPrefix,
+	}
+	name, _, err = noGlobals.GetMapNameFromBPFPinPath("/sys/fs/bpf/globals/aws/maps/global_policy_events")
+	assert.Empty(t, name, "global pin must not parse when GlobalMaps is empty")
+	assert.Error(t, err)
+	assert.False(t, noGlobals.isGlobalMap(name))
 }
 
 func TestProgType(t *testing.T) {
@@ -786,16 +2645,19 @@ func TestLoadMap(t *testing.T) {
 		mapInfo    ebpf_maps.BpfMapInfo
 		wantMapID  uint32
 		wantErr    bool
+		wantErrStr string
 		getInfoErr error
 		pinPath    string
+		classifier mapClassifier
 	}{
 		{
-			name:      "Successful retrieval of map info",
-			pinType:   constdef.PIN_NONE.Index(),
-			mapFD:     10,
-			mapInfo:   ebpf_maps.BpfMapInfo{Id: 12345},
-			wantMapID: 12345,
-			wantErr:   false,
+			name:       "Successful retrieval of map info",
+			pinType:    constdef.PIN_NONE.Index(),
+			mapFD:      10,
+			mapInfo:    ebpf_maps.BpfMapInfo{Id: 12345},
+			wantMapID:  12345,
+			wantErr:    false,
+			classifier: mapClassifier{namespacedMaps: map[string]struct{}{"test_map": {}}},
 		},
 		{
 			name:       "Map retrieval error",
@@ -803,15 +2665,37 @@ func TestLoadMap(t *testing.T) {
 			mapFD:      20,
 			getInfoErr: fmt.Errorf("failed to get map info"),
 			wantErr:    true,
+			classifier: mapClassifier{namespacedMaps: map[string]struct{}{"test_map": {}}},
 		},
 		{
-			name:      "Pinned map ID read from its FD, not the pin path",
-			pinType:   constdef.PIN_GLOBAL_NS.Index(),
-			mapFD:     30,
-			mapInfo:   ebpf_maps.BpfMapInfo{Id: 54321},
-			wantMapID: 54321,
-			wantErr:   false,
-			pinPath:   "/sys/fs/bpf/globals/aws/maps/test_map",
+			name:       "Pinned map retrieval from path",
+			pinType:    constdef.PIN_GLOBAL_NS.Index(),
+			mapFD:      30,
+			mapInfo:    ebpf_maps.BpfMapInfo{Id: 54321},
+			wantMapID:  54321,
+			wantErr:    false,
+			pinPath:    "/sys/fs/bpf/globals/aws/maps/test_map",
+			classifier: mapClassifier{namespacedMaps: map[string]struct{}{"test_map": {}}},
+		},
+		{
+			// A global map name loads successfully.
+			name:       "Global map name is classified global, not namespaced",
+			pinType:    constdef.PIN_NONE.Index(),
+			mapFD:      35,
+			mapInfo:    ebpf_maps.BpfMapInfo{Id: 11111},
+			wantMapID:  11111,
+			wantErr:    false,
+			classifier: mapClassifier{globalMaps: map[string]struct{}{"test_map": {}}},
+		},
+		{
+			// A map in neither list fails the load.
+			name:       "map in neither list fails the load",
+			pinType:    constdef.PIN_NONE.Index(),
+			mapFD:      40,
+			mapInfo:    ebpf_maps.BpfMapInfo{Id: 99999},
+			wantErr:    true,
+			wantErrStr: `"test_map" is not in Config.NamespacedMaps or Config.GlobalMaps`,
+			classifier: mapClassifier{},
 		},
 	}
 
@@ -833,8 +2717,9 @@ func TestLoadMap(t *testing.T) {
 
 			// Set up the loader and the map input
 			elfLoader := &elfLoader{
-				bpfMapApi:  mockBpfMapAPI,
-				bpfProgApi: mockBpfProgAPI,
+				mapClassifier: tt.classifier,
+				bpfMapApi:     mockBpfMapAPI,
+				bpfProgApi:    mockBpfProgAPI,
 			}
 			parsedMapData := []ebpf_maps.CreateEBPFMapInput{
 				{
@@ -846,8 +2731,8 @@ func TestLoadMap(t *testing.T) {
 			loadedMaps, err := elfLoader.loadMap(parsedMapData)
 			if tt.wantErr {
 				assert.Error(t, err)
-				if tt.getInfoErr != nil {
-					assert.ErrorIs(t, err, tt.getInfoErr)
+				if tt.wantErrStr != "" {
+					assert.Contains(t, err.Error(), tt.wantErrStr)
 				}
 			} else {
 				assert.NoError(t, err)
@@ -945,7 +2830,7 @@ func TestSubprogramParseProg(t *testing.T) {
 
 	elfFile, err := elf.NewFile(f)
 	assert.NoError(t, err)
-	elfLoader := newElfLoader(elfFile, m.ebpf_maps, m.ebpf_progs, "test", nil)
+	elfLoader := newElfLoader(elfFile, m.ebpf_maps, m.ebpf_progs, "test", testClassifier())
 
 	err = elfLoader.parseSection()
 	assert.NoError(t, err)
@@ -1007,7 +2892,7 @@ func TestChainedSubprogramParseProg(t *testing.T) {
 
 	elfFile, err := elf.NewFile(f)
 	assert.NoError(t, err)
-	elfLoader := newElfLoader(elfFile, m.ebpf_maps, m.ebpf_progs, "test", nil)
+	elfLoader := newElfLoader(elfFile, m.ebpf_maps, m.ebpf_progs, "test", testClassifier())
 
 	err = elfLoader.parseSection()
 	assert.NoError(t, err)
@@ -1146,7 +3031,7 @@ func TestMultiProgramOneSectionParseProg(t *testing.T) {
 
 	elfFile, err := elf.NewFile(f)
 	assert.NoError(t, err)
-	elfLoader := newElfLoader(elfFile, m.ebpf_maps, m.ebpf_progs, "test", nil)
+	elfLoader := newElfLoader(elfFile, m.ebpf_maps, m.ebpf_progs, "test", testClassifierWith("shared_map"))
 
 	err = elfLoader.parseSection()
 	assert.NoError(t, err)
@@ -1222,7 +3107,7 @@ func TestMultiProgramOneSectionWithSubprogRejected(t *testing.T) {
 
 	elfFile, err := elf.NewFile(f)
 	assert.NoError(t, err)
-	elfLoader := newElfLoader(elfFile, m.ebpf_maps, m.ebpf_progs, "test", nil)
+	elfLoader := newElfLoader(elfFile, m.ebpf_maps, m.ebpf_progs, "test", testClassifierWith("shared_map"))
 
 	err = elfLoader.parseSection()
 	assert.NoError(t, err)
@@ -1262,7 +3147,7 @@ func TestMultiSubprogramWithDistinctSubprogsRejected(t *testing.T) {
 
 	elfFile, err := elf.NewFile(f)
 	assert.NoError(t, err)
-	elfLoader := newElfLoader(elfFile, m.ebpf_maps, m.ebpf_progs, "test", nil)
+	elfLoader := newElfLoader(elfFile, m.ebpf_maps, m.ebpf_progs, "test", testClassifierWith("map_alpha", "map_beta"))
 
 	assert.NoError(t, elfLoader.parseSection())
 
@@ -1300,7 +3185,7 @@ func TestTextOnlyMapAssociation(t *testing.T) {
 
 	elfFile, err := elf.NewFile(f)
 	assert.NoError(t, err)
-	elfLoader := newElfLoader(elfFile, m.ebpf_maps, m.ebpf_progs, "test", nil)
+	elfLoader := newElfLoader(elfFile, m.ebpf_maps, m.ebpf_progs, "test", testClassifierWith("textonly_map"))
 
 	assert.NoError(t, elfLoader.parseSection())
 	assert.NotNil(t, elfLoader.textSection)
@@ -1348,7 +3233,7 @@ func TestSubprogramNoMapRelocation(t *testing.T) {
 
 	elfFile, err := elf.NewFile(f)
 	assert.NoError(t, err)
-	elfLoader := newElfLoader(elfFile, m.ebpf_maps, m.ebpf_progs, "test", nil)
+	elfLoader := newElfLoader(elfFile, m.ebpf_maps, m.ebpf_progs, "test", testClassifier())
 
 	assert.NoError(t, elfLoader.parseSection())
 	assert.NotNil(t, elfLoader.textSection)
@@ -1405,7 +3290,7 @@ func TestSubprogramGlobalMapRelocation(t *testing.T) {
 
 	elfFile, err := elf.NewFile(f)
 	assert.NoError(t, err)
-	elfLoader := newElfLoader(elfFile, m.ebpf_maps, m.ebpf_progs, "", nil)
+	elfLoader := newElfLoader(elfFile, m.ebpf_maps, m.ebpf_progs, "", testClassifier())
 
 	assert.NoError(t, elfLoader.parseSection())
 	assert.NotNil(t, elfLoader.reloSectionMap[uint32(elfLoader.textSectionIndex)],
@@ -1505,7 +3390,12 @@ func TestSubprogramRealKernelLoad(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			client := New(Config{NamespacedMaps: testNamespacedMaps})
+			client, err := New(Config{
+				NamespacedMaps:  append([]string{"textonly_map"}, testNamespacedMaps...),
+				GlobalMaps:      testGlobalMaps,
+				GlobalPinPrefix: testGlobalPinPrefix,
+			})
+			require.NoError(t, err)
 			progs, maps, err := client.LoadBpfFile(tt.elf, tt.pinPrefix)
 			// Best-effort cleanup of the pins this load created.
 			defer func() {
@@ -1578,7 +3468,8 @@ func TestLoadBpfFile_ConcurrentSameIdentifier(t *testing.T) {
 		elfPath = "../../test-data/tc.ingress.bpf.elf"
 		ident   = "concurrent_test@ns"
 	)
-	client := New(Config{NamespacedMaps: testNamespacedMaps})
+	client, err := New(Config{NamespacedMaps: testNamespacedMaps, GlobalMaps: testGlobalMaps, GlobalPinPrefix: testGlobalPinPrefix})
+	require.NoError(t, err)
 	require.NoError(t, client.IncreaseRlimit())
 
 	// closeLoad releases every FD a successful load returned. maps holds all
@@ -1705,7 +3596,7 @@ func TestSubprogramInCustomSectionRejected(t *testing.T) {
 
 	elfFile, err := elf.NewFile(f)
 	assert.NoError(t, err)
-	elfLoader := newElfLoader(elfFile, m.ebpf_maps, m.ebpf_progs, "test", nil)
+	elfLoader := newElfLoader(elfFile, m.ebpf_maps, m.ebpf_progs, "test", testClassifierWith("m"))
 	assert.NoError(t, elfLoader.parseSection())
 
 	mapData, err := elfLoader.parseMap(BpfCustomData{})
@@ -1753,7 +3644,8 @@ func parseKfuncELF(t *testing.T, path string, resolver btf.KfuncResolver) (map[s
 
 	elfFile, err := elf.NewFile(f)
 	assert.NoError(t, err)
-	elfLoader := newElfLoader(elfFile, m.ebpf_maps, m.ebpf_progs, "test", nil)
+	// Fixtures declare either kfunc_counters or kfunc_subprog_counters.
+	elfLoader := newElfLoader(elfFile, m.ebpf_maps, m.ebpf_progs, "test", mapClassifier{namespacedMaps: setOf([]string{"kfunc_counters", "kfunc_subprog_counters"})})
 	elfLoader.kfuncResolver = resolver
 	assert.NoError(t, elfLoader.parseSection())
 
@@ -1886,7 +3778,7 @@ func TestNoKfuncsSkipsResolver(t *testing.T) {
 
 	elfFile, err := elf.NewFile(f)
 	assert.NoError(t, err)
-	elfLoader := newElfLoader(elfFile, m.ebpf_maps, m.ebpf_progs, "test", nil)
+	elfLoader := newElfLoader(elfFile, m.ebpf_maps, m.ebpf_progs, "test", mapClassifier{namespacedMaps: setOf([]string{"aws_conntrack_map"})})
 	resolver := &fakeKfuncResolver{err: errors.New("must not be called")}
 	elfLoader.kfuncResolver = resolver
 	assert.NoError(t, elfLoader.parseSection())
@@ -1955,6 +3847,10 @@ func TestLoadFailureReleasesCreatedObjects(t *testing.T) {
 	}
 	mapFDs := map[string]uint32{"ingress_map": ingressMapFD, "aws_conntrack_map": conntrackMapFD, "policy_events": eventsMapFD}
 	errInjected := errors.New("injected")
+	t.Cleanup(func() {
+		sdkCache.Delete("aws_conntrack_map")
+		sdkCache.Delete("policy_events")
+	})
 
 	tests := []struct {
 		name string
@@ -1964,9 +3860,8 @@ func TestLoadFailureReleasesCreatedObjects(t *testing.T) {
 		// wantMaps are the map FDs released; wantProgs is how many programs are.
 		wantMaps  []int
 		wantProgs int
-		// prefix and namespaced override the loader's pin prefix and classifier.
-		prefix     string
-		namespaced map[string]struct{}
+		// prefix overrides the loader's pin prefix.
+		prefix string
 	}{
 		{name: "create ingress_map", failAt: "CreateBPFMap", n: 1},
 		{name: "get ingress_map info", failAt: "GetBPFmapInfo", n: 1, wantMaps: []int{ingressMapFD}},
@@ -1977,7 +3872,6 @@ func TestLoadFailureReleasesCreatedObjects(t *testing.T) {
 		{name: "get program info", failAt: "progInfoByFD", n: 2, wantMaps: []int{ingressMapFD}, wantProgs: 2},
 		{name: "get associated map IDs", failAt: "GetBPFProgAssociatedMapsIDs", n: 1, wantMaps: []int{ingressMapFD}, wantProgs: 3},
 		{name: "pin prefix with underscore", failAt: "LoadProg", n: 1, wantMaps: []int{ingressMapFD}, prefix: "web_v2@ns"},
-		{name: "no namespaced maps configured", failAt: "LoadProg", n: 3, wantProgs: 2, namespaced: map[string]struct{}{}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -2027,14 +3921,14 @@ func TestLoadFailureReleasesCreatedObjects(t *testing.T) {
 			defer f.Close()
 			elfFile, err := elf.NewFile(f)
 			assert.NoError(t, err)
-			prefix, namespaced := "test", map[string]struct{}{"ingress_map": {}}
+			prefix := "test"
 			if tt.prefix != "" {
 				prefix = tt.prefix
 			}
-			if tt.namespaced != nil {
-				namespaced = tt.namespaced
-			}
-			loader := newElfLoader(elfFile, m.ebpf_maps, m.ebpf_progs, prefix, namespaced)
+			loader := newElfLoader(elfFile, m.ebpf_maps, m.ebpf_progs, prefix, mapClassifier{
+				namespacedMaps: map[string]struct{}{"ingress_map": {}},
+				globalMaps:     setOf(testGlobalMaps),
+			})
 
 			progs, maps, err := loader.doLoadELF(BpfCustomData{})
 			assert.Error(t, err)
@@ -2064,6 +3958,10 @@ func TestLoadFailureReleasesCreatedObjects(t *testing.T) {
 func TestLoadSuccessReleasesNothing(t *testing.T) {
 	m := setup(t, "../../test-data/tc.ingress.bpf.elf")
 	defer m.ctrl.Finish()
+	t.Cleanup(func() {
+		sdkCache.Delete("aws_conntrack_map")
+		sdkCache.Delete("policy_events")
+	})
 	released := recordReleases(t)
 	m.ebpf_maps.EXPECT().CreateBPFMap(gomock.Any()).AnyTimes().Return(ebpf_maps.BpfMap{MapFD: 101}, nil)
 	m.ebpf_maps.EXPECT().GetBPFmapInfo(gomock.Any()).AnyTimes()
@@ -2076,7 +3974,10 @@ func TestLoadSuccessReleasesNothing(t *testing.T) {
 	defer f.Close()
 	elfFile, err := elf.NewFile(f)
 	assert.NoError(t, err)
-	loader := newElfLoader(elfFile, m.ebpf_maps, m.ebpf_progs, "test", map[string]struct{}{"ingress_map": {}})
+	loader := newElfLoader(elfFile, m.ebpf_maps, m.ebpf_progs, "test", mapClassifier{
+		namespacedMaps: map[string]struct{}{"ingress_map": {}},
+		globalMaps:     setOf(testGlobalMaps),
+	})
 
 	_, _, err = loader.doLoadELF(BpfCustomData{})
 	assert.NoError(t, err)
@@ -2134,7 +4035,10 @@ func TestLoadFailureReleasesRealKernelObjects(t *testing.T) {
 	defer f.Close()
 	elfFile, err := elf.NewFile(f)
 	assert.NoError(t, err)
-	loader := newElfLoader(elfFile, &ebpf_maps.BpfMap{}, mockBpfProgAPI, "rk_release", map[string]struct{}{"ingress_map": {}})
+	loader := newElfLoader(elfFile, &ebpf_maps.BpfMap{}, mockBpfProgAPI, "rk_release", mapClassifier{
+		namespacedMaps: map[string]struct{}{"ingress_map": {}},
+		globalMaps:     setOf(testGlobalMaps),
+	})
 
 	_, _, err = loader.doLoadELF(BpfCustomData{})
 	assert.ErrorContains(t, err, "injected")
@@ -2180,7 +4084,10 @@ func TestLoadFailureKeepsReplacedPin(t *testing.T) {
 	defer f.Close()
 	elfFile, err := elf.NewFile(f)
 	assert.NoError(t, err)
-	loader := newElfLoader(elfFile, &ebpf_maps.BpfMap{}, mockBpfProgAPI, "rk_replaced", map[string]struct{}{"ingress_map": {}})
+	loader := newElfLoader(elfFile, &ebpf_maps.BpfMap{}, mockBpfProgAPI, "rk_replaced", mapClassifier{
+		namespacedMaps: map[string]struct{}{"ingress_map": {}},
+		globalMaps:     setOf(testGlobalMaps),
+	})
 
 	_, _, err = loader.doLoadELF(BpfCustomData{})
 	assert.ErrorContains(t, err, "injected")
@@ -2258,7 +4165,10 @@ func TestLoadFailureReleasesRealKernelPrograms(t *testing.T) {
 	defer f.Close()
 	elfFile, err := elf.NewFile(f)
 	assert.NoError(t, err)
-	loader := newElfLoader(elfFile, &ebpf_maps.BpfMap{}, progAPI, "rk_progfail", map[string]struct{}{"ingress_map": {}})
+	loader := newElfLoader(elfFile, &ebpf_maps.BpfMap{}, progAPI, "rk_progfail", mapClassifier{
+		namespacedMaps: map[string]struct{}{"ingress_map": {}},
+		globalMaps:     setOf(testGlobalMaps),
+	})
 
 	countFDs := func() int {
 		entries, err := os.ReadDir("/proc/self/fd")
@@ -2300,7 +4210,7 @@ func TestLoadFailureInParseProgReleasesMaps(t *testing.T) {
 	elfFile, err := elf.NewFile(f)
 	assert.NoError(t, err)
 	// kfunc_counters must be namespaced, or it is cached as global and kept.
-	loader := newElfLoader(elfFile, m.ebpf_maps, m.ebpf_progs, "test", map[string]struct{}{"kfunc_counters": {}})
+	loader := newElfLoader(elfFile, m.ebpf_maps, m.ebpf_progs, "test", mapClassifier{namespacedMaps: map[string]struct{}{"kfunc_counters": {}}})
 	loader.kfuncResolver = &fakeKfuncResolver{err: errors.New("injected")}
 
 	_, _, err = loader.doLoadELF(BpfCustomData{})
