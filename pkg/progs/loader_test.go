@@ -24,6 +24,7 @@ import (
 	"unsafe"
 
 	constdef "github.com/aws/aws-ebpf-sdk-go/pkg/constants"
+	ebpf_maps "github.com/aws/aws-ebpf-sdk-go/pkg/maps"
 	"github.com/aws/aws-ebpf-sdk-go/pkg/metrics"
 	"github.com/aws/aws-ebpf-sdk-go/pkg/utils"
 	"github.com/stretchr/testify/assert"
@@ -231,5 +232,55 @@ func TestGetProgFromPinPathClosesFDOnInfoError(t *testing.T) {
 	_, pinnedFD, err := (&BpfProgram{}).GetProgFromPinPath(pinPath)
 	assert.ErrorContains(t, err, "injected")
 	assert.Equal(t, -1, pinnedFD)
+	assert.Equal(t, before, countFDs())
+}
+
+// BpfGetMapInfoFromProgInfo closes the temporary map FD it opened via
+// GetMapFDFromID when the subsequent map info lookup fails.
+func TestBpfGetMapInfoFromProgInfoClosesFDOnInfoError(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("requires root to load programs and maps into the kernel")
+	}
+
+	bpfMap, err := (&ebpf_maps.BpfMap{}).CreateBPFMap(ebpf_maps.CreateEBPFMapInput{
+		Type:       uint32(constdef.BPF_MAP_TYPE_HASH),
+		KeySize:    4,
+		ValueSize:  4,
+		MaxEntries: 1,
+		PinOptions: &ebpf_maps.BpfMapPinOptions{Type: constdef.PIN_NONE.Index()},
+		Name:       "rk_infoerr_map",
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { unix.Close(int(bpfMap.MapFD)) })
+
+	// r1 = map_fd (BPF_PSEUDO_MAP_FD); r0 = 0; exit
+	insns := (&utils.BPFInsn{Code: 0x18, DstReg: 1, SrcReg: 1, Imm: int32(bpfMap.MapFD)}).ConvertBPFInstructionToByteStream()
+	insns = append(insns, make([]byte, 8)...)
+	insns = append(insns, 0xb7, 0, 0, 0, 0, 0, 0, 0)
+	insns = append(insns, 0x95, 0, 0, 0, 0, 0, 0, 0)
+
+	progFD, err := (&BpfProgram{}).LoadProg(CreateEBPFProgInput{
+		ProgType: "tc_cls", ProgData: insns, LicenseStr: "GPL", InsDefSize: 8,
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { unix.Close(progFD) })
+
+	bpfProgInfo, err := GetBPFprogInfo(progFD)
+	require.NoError(t, err)
+	require.EqualValues(t, 1, bpfProgInfo.NrMapIDs)
+
+	orig := mapInfoByFD
+	t.Cleanup(func() { mapInfoByFD = orig })
+	mapInfoByFD = func(int) (ebpf_maps.BpfMapInfo, error) { return ebpf_maps.BpfMapInfo{}, errors.New("injected") }
+
+	countFDs := func() int {
+		entries, err := os.ReadDir("/proc/self/fd")
+		require.NoError(t, err)
+		return len(entries)
+	}
+
+	before := countFDs()
+	_, _, err = BpfGetMapInfoFromProgInfo(progFD, bpfProgInfo.NrMapIDs)
+	assert.ErrorContains(t, err, "injected")
 	assert.Equal(t, before, countFDs())
 }

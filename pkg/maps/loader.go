@@ -713,15 +713,16 @@ func (m *BpfMap) GetMapFromPinPath(pinPath string) (BpfMapInfo, error) {
 
 	}
 
+	defer func() {
+		if closeErr := unix.Close(int(mapFD)); closeErr != nil {
+			log.Errorf("failed to close map FD %d for pin %s: %v", mapFD, pinPath, closeErr)
+		}
+	}()
+
 	bpfMapInfo, err := mapInfoByFD(mapFD)
 	if err != nil {
 		log.Errorf("failed to get map Info for FD - %d", mapFD)
-		unix.Close(int(mapFD))
 		return bpfMapInfo, err
-	}
-	err = unix.Close(int(mapFD))
-	if err != nil {
-		log.Infof("Failed to close but return the mapinfo")
 	}
 
 	return bpfMapInfo, nil

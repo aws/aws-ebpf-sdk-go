@@ -18,6 +18,7 @@ import (
 	"bytes"
 	"debug/elf"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -55,10 +56,28 @@ const (
 var log = logger.Get()
 var sdkCache = cache.Get()
 
-// Config carries SDK construction options. NamespacedMaps lists BPF map names
-// that should be treated as per-namespace (per-pod-identifier) rather than global
+// getMapInfoFromProgInfo is ebpf_progs.BpfGetMapInfoFromProgInfo. Overridden in tests.
+var getMapInfoFromProgInfo = ebpf_progs.BpfGetMapInfoFromProgInfo
+
+// mapFDFromID is utils.GetMapFDFromID. Overridden in tests.
+var mapFDFromID = utils.GetMapFDFromID
+
+// ErrPartialRecovery is returned by the recovery and listing walks when some pins
+// could not be rebuilt but others were. The error comes back WITH a usable result:
+// callers must test errors.Is(err, ErrPartialRecovery) and keep the returned data
+// rather than treating the error as total failure.
+var ErrPartialRecovery = errors.New("partial recovery")
+
+// Config carries SDK construction options. Every pinned map name must appear in
+// exactly one of NamespacedMaps or GlobalMaps, and both lists must be non-empty;
+// New rejects anything else.
 type Config struct {
+	// NamespacedMaps lists map names pinned per pod identifier.
 	NamespacedMaps []string
+	// GlobalMaps lists map names pinned once per node.
+	GlobalMaps []string
+	// GlobalPinPrefix is the filename prefix of node-wide pins, e.g. "global".
+	GlobalPinPrefix string
 }
 
 type BpfSDKClient interface {
@@ -68,6 +87,7 @@ type BpfSDKClient interface {
 	RecoverGlobalMaps() (map[string]ebpf_maps.BpfMap, error)
 	RecoverAllBpfProgramsAndMaps() (map[string]BpfData, error)
 	GetAllBpfProgramsAndMaps() (map[string]BpfData, error)
+	GetProgIdentifierFromBPFPinPath(pinPath string) (string, string, bool, error)
 }
 
 type BpfData struct {
@@ -82,9 +102,17 @@ type BpfCustomData struct {
 }
 
 // mapClassifier classifies BPF pin paths as global vs per-namespace using the
-// configured set of namespaced map names.
+// caller-configured map names and global pin prefix.
 type mapClassifier struct {
-	namespacedMaps map[string]struct{}
+	namespacedMaps  map[string]struct{}
+	globalMaps      map[string]struct{}
+	globalPinPrefix string
+}
+
+// isGlobalMap reports whether mapName is listed in Config.GlobalMaps.
+func (m *mapClassifier) isGlobalMap(mapName string) bool {
+	_, ok := m.globalMaps[mapName]
+	return ok
 }
 
 type bpfSDKClient struct {
@@ -144,16 +172,43 @@ type elfLoader struct {
 	created []createdObject
 }
 
-func New(cfg Config) BpfSDKClient {
+// New returns a BpfSDKClient that classifies pins using cfg. It returns an error for
+// a cfg that cannot classify them: a name in both lists, either list empty, or
+// GlobalMaps set with an empty GlobalPinPrefix.
+func New(cfg Config) (BpfSDKClient, error) {
 	nsSet := make(map[string]struct{}, len(cfg.NamespacedMaps))
 	for _, m := range cfg.NamespacedMaps {
 		nsSet[m] = struct{}{}
 	}
-	return &bpfSDKClient{
-		mapClassifier: mapClassifier{namespacedMaps: nsSet},
-		mapApi:        &ebpf_maps.BpfMap{},
-		progApi:       &ebpf_progs.BpfProgram{},
+	globalSet := make(map[string]struct{}, len(cfg.GlobalMaps))
+	for _, m := range cfg.GlobalMaps {
+		globalSet[m] = struct{}{}
 	}
+
+	// Reject at construction rather than as unrecovered workloads after a restart.
+	for _, m := range cfg.NamespacedMaps {
+		if _, inBoth := globalSet[m]; inBoth {
+			return nil, fmt.Errorf("Config: map %q is in both NamespacedMaps and GlobalMaps; it will be classified global everywhere, so its per-pod pins cannot be recovered", m)
+		}
+	}
+	// An empty prefix would match nothing the SDK pins.
+	if len(cfg.GlobalMaps) > 0 && cfg.GlobalPinPrefix == "" {
+		return nil, fmt.Errorf("Config: GlobalMaps lists %d map(s) but GlobalPinPrefix is empty; global pins are matched as \"<prefix>_<mapName>\", so none of the configured global maps can be recognized or recovered", len(cfg.GlobalMaps))
+	}
+	// Both lists are required: either one empty leaves its pins unrecognized by recovery.
+	if len(cfg.NamespacedMaps) == 0 || len(cfg.GlobalMaps) == 0 {
+		return nil, fmt.Errorf("Config: both NamespacedMaps and GlobalMaps are required and must be non-empty (got %d and %d); a caller with no maps to classify on one axis still cannot leave it empty, since recovery cannot distinguish that from a missing config", len(cfg.NamespacedMaps), len(cfg.GlobalMaps))
+	}
+
+	return &bpfSDKClient{
+		mapClassifier: mapClassifier{
+			namespacedMaps:  nsSet,
+			globalMaps:      globalSet,
+			globalPinPrefix: cfg.GlobalPinPrefix,
+		},
+		mapApi:  &ebpf_maps.BpfMap{},
+		progApi: &ebpf_progs.BpfProgram{},
+	}, nil
 }
 
 var _ BpfSDKClient = &bpfSDKClient{}
@@ -169,9 +224,10 @@ func (b *bpfSDKClient) IncreaseRlimit() error {
 	return nil
 }
 
-func newElfLoader(elfFile *elf.File, bpfmapapi ebpf_maps.BpfMapAPIs, bpfprogapi ebpf_progs.BpfProgAPIs, customizedpinPath string, namespacedMaps map[string]struct{}) *elfLoader {
+// newElfLoader builds a loader that classifies pins with the client's classifier.
+func newElfLoader(elfFile *elf.File, bpfmapapi ebpf_maps.BpfMapAPIs, bpfprogapi ebpf_progs.BpfProgAPIs, customizedpinPath string, classifier mapClassifier) *elfLoader {
 	elfloader := &elfLoader{
-		mapClassifier:     mapClassifier{namespacedMaps: namespacedMaps},
+		mapClassifier:     classifier,
 		elfFile:           elfFile,
 		bpfMapApi:         bpfmapapi,
 		bpfProgApi:        bpfprogapi,
@@ -200,7 +256,7 @@ func (b *bpfSDKClient) LoadBpfFile(path, customizedPinPath string) (map[string]B
 		return nil, nil, err
 	}
 
-	elfLoader := newElfLoader(elfFile, b.mapApi, b.progApi, customizedPinPath, b.namespacedMaps)
+	elfLoader := newElfLoader(elfFile, b.mapApi, b.progApi, customizedPinPath, b.mapClassifier)
 
 	bpfLoadedProg, bpfLoadedMaps, err := elfLoader.doLoadELF(BpfCustomData{})
 	if err != nil {
@@ -223,7 +279,7 @@ func (b *bpfSDKClient) LoadBpfFileWithCustomData(inputData BpfCustomData) (map[s
 		return nil, nil, err
 	}
 
-	elfLoader := newElfLoader(elfFile, b.mapApi, b.progApi, inputData.CustomPinPath, b.namespacedMaps)
+	elfLoader := newElfLoader(elfFile, b.mapApi, b.progApi, inputData.CustomPinPath, b.mapClassifier)
 
 	bpfLoadedProg, bpfLoadedMaps, err := elfLoader.doLoadELF(inputData)
 	if err != nil {
@@ -341,14 +397,19 @@ func (e *elfLoader) loadMap(parsedMapData []ebpf_maps.CreateEBPFMapInput) (map[s
 
 		programmedMaps[loadedMaps.Name] = bpfMap
 
-		// Classify by map name: pinPath can't be split reliably when the
-		// pin prefix contains '_'.
-		if !e.isNamespacedMap(loadedMaps.Name) {
+		// Same positive-list check as recovery, so a map is classified identically now and
+		// after a restart. A name in neither list is a Config bug; fail the load.
+		switch {
+		case e.isGlobalMap(loadedMaps.Name):
 			//Add to global cache
 			sdkCache.Set(loadedMaps.Name, int(bpfMap.MapFD))
 			log.Infof("Added map Name %s and FD %d to SDK cache", loadedMaps.Name, bpfMap.MapFD)
 			// Cached maps are shared with later loads, so a failed load keeps them.
 			e.created = e.created[:len(e.created)-1]
+		case e.isNamespacedMap(loadedMaps.Name):
+			// Per-pod map: nothing further to do.
+		default:
+			return nil, fmt.Errorf("map %q is not in Config.NamespacedMaps or Config.GlobalMaps; cannot classify it for recovery", loadedMaps.Name)
 		}
 	}
 	return programmedMaps, nil
@@ -1219,99 +1280,209 @@ func (m *mapClassifier) isNamespacedMap(mapName string) bool {
 	return ok
 }
 
-func (m *mapClassifier) GetMapNameFromBPFPinPath(pinPath string) (string, string) {
+// GetMapNameFromBPFPinPath splits a map pin filename into the map name and the
+// owning pod identifier.
+//
+// Per-pod pins are "<podName>@<namespace>_<mapName>"; the pod name may contain
+// underscores, so the boundary is the first underscore after the "@". Global pins
+// are "<globalPinPrefix>_<mapName>" with a configured map name. Anything else,
+// including empty components, returns an error and empty names. It does not log;
+// the caller owns reporting.
+func (m *mapClassifier) GetMapNameFromBPFPinPath(pinPath string) (string, string, error) {
 	splittedPinPath := strings.Split(pinPath, "/")
-	lastSegment := splittedPinPath[len(splittedPinPath)-1]
-	mapNamespace, mapName, _ := strings.Cut(lastSegment, "_")
-	log.Infof("Found Identified - %s : %s", mapNamespace, mapName)
+	pinnedMap := splittedPinPath[len(splittedPinPath)-1]
 
-	if m.isNamespacedMap(mapName) {
-		log.Infof("Adding %s -> %s", mapName, mapNamespace)
-		return mapName, mapNamespace
+	if podName, rest, found := strings.Cut(pinnedMap, "@"); found {
+		mapNamespace, mapName, ok := strings.Cut(rest, "_")
+		if !ok {
+			return "", "", fmt.Errorf("map pin %q: no map name after the namespace", pinnedMap)
+		}
+		// Separators alone are not enough: reject empty components.
+		if podName == "" || mapNamespace == "" || mapName == "" {
+			return "", "", fmt.Errorf("map pin %q: empty pod name, namespace or map name", pinnedMap)
+		}
+		return mapName, podName + "@" + mapNamespace, nil
 	}
 
-	log.Infof("Adding GLOBAL %s -> %s", mapName, mapName)
-	return mapName, mapName
+	// Match the exact map name, so a pod named "global.*" with an unmigrated pin is not taken for a global pin.
+	if prefix, mapName, ok := strings.Cut(pinnedMap, "_"); ok && prefix == m.globalPinPrefix && m.isGlobalMap(mapName) {
+		return mapName, mapName, nil
+	}
+
+	return "", "", fmt.Errorf("map pin %q: unrecognized pin format, expected %q or %q",
+		pinnedMap, "<podName>@<namespace>_<mapName>", m.globalPinPrefix+"_<globalMapName>")
 }
 
-func (m *mapClassifier) IsMapGlobal(pinPath string) bool {
-	mapName, _ := m.GetMapNameFromBPFPinPath(pinPath)
-	return !m.isNamespacedMap(mapName)
+// GetProgIdentifierFromBPFPinPath returns the pod identifier that owns the program
+// pinned at pinPath, and whether the pin is node-wide (global).
+//
+// Per-pod pins are "<podName>@<namespace>_<progName>"; global pins are
+// "<globalPinPrefix>_<progName>". Anything else returns an error. It does not log.
+//
+// Known limitation: an unmigrated legacy pin for a pod named "<prefix>.*" is
+// classified as global and skipped.
+func (b *bpfSDKClient) GetProgIdentifierFromBPFPinPath(pinPath string) (podIdentifier string, progName string, isGlobal bool, err error) {
+	splittedPinPath := strings.Split(pinPath, "/")
+	pinnedProg := splittedPinPath[len(splittedPinPath)-1]
+
+	if podName, rest, found := strings.Cut(pinnedProg, "@"); found {
+		progNamespace, progName, ok := strings.Cut(rest, "_")
+		if !ok {
+			return "", "", false, fmt.Errorf("prog pin %q: no prog name after the namespace", pinnedProg)
+		}
+		// As in GetMapNameFromBPFPinPath: reject empty components.
+		if podName == "" || progNamespace == "" || progName == "" {
+			return "", "", false, fmt.Errorf("prog pin %q: empty pod name, namespace or prog name", pinnedProg)
+		}
+		return podName + "@" + progNamespace, progName, false, nil
+	}
+
+	if prefix, progName, ok := strings.Cut(pinnedProg, "_"); ok && prefix == b.globalPinPrefix && progName != "" {
+		return "", progName, true, nil
+	}
+
+	return "", "", false, fmt.Errorf("prog pin %q: unrecognized pin format, expected %q or %q",
+		pinnedProg, "<podName>@<namespace>_<progName>", b.globalPinPrefix+"_<progName>")
 }
 
+// RecoverGlobalMaps returns the node-wide (global) maps pinned on the BPF FS,
+// keyed by pin path.
+//
+// Partial by design: a global pin it cannot read, or a configured global map
+// with no pin, costs only that map. It returns what it recovered together with
+// an error wrapping ErrPartialRecovery, so callers must test
+// errors.Is(err, ErrPartialRecovery) and check which of Config.GlobalMaps are
+// present. Returned FDs belong to the caller; recovered maps stay in sdkCache.
+//
+// A nil map and a plain error mean a hard failure: BPF FS missing or not
+// mounted, or pins present but none matching GlobalMaps/GlobalPinPrefix.
+// Nothing pinned yet (first start) returns an empty set and a nil error.
 func (b *bpfSDKClient) RecoverGlobalMaps() (map[string]ebpf_maps.BpfMap, error) {
 	_, err := os.Stat(constdef.BPF_DIR_MNT)
 	if err != nil {
 		log.Infof("BPF FS director is not present")
-		return nil, fmt.Errorf("BPF directory is not present %v", err)
+		return nil, fmt.Errorf("BPF directory is not present: %w", err)
 	}
 	loadedGlobalMaps := make(map[string]ebpf_maps.BpfMap)
+
+	recoveredNames := make(map[string]struct{})
+
+	// recoveryErrs collects per-pin failures so the walk continues.
+	var recoveryErrs []error
+	// Distinguishes "pins but none matched" from "no pins".
+	pinsSeen := 0
 	var statfs syscall.Statfs_t
 	if err := syscall.Statfs(constdef.BPF_DIR_MNT, &statfs); err == nil && statfs.Type == unix.BPF_FS_MAGIC {
-		if err := filepath.Walk(constdef.MAP_BPF_FS, func(pinPath string, fsinfo os.FileInfo, err error) error {
-			if err != nil {
-				return err
-			}
-			if !fsinfo.IsDir() {
-				log.Infof("Dumping pinpaths - ", pinPath)
-				if b.IsMapGlobal(pinPath) {
-					log.Infof("Found global pinpaths - ", pinPath)
-					bpfMapInfo, err := b.mapApi.GetMapFromPinPath(pinPath)
-					if err != nil {
-						log.Errorf("error getting mapInfo for Global pin path, this shouldn't happen")
-						return err
-					}
-					mapID := bpfMapInfo.Id
-					log.Infof("Got ID %d", mapID)
-
-					//Get map name
-					mapName, _ := b.GetMapNameFromBPFPinPath(pinPath)
-
-					log.Infof("Adding ID %d to name %s", mapID, mapName)
-
-					recoveredBpfMap := ebpf_maps.BpfMap{}
-
-					//Fill BPF map
-					recoveredBpfMap.MapID = uint32(mapID)
-					//Fill New FD since old FDs will be deleted on recovery
-					mapFD, err := utils.GetMapFDFromID(int(mapID))
-					if err != nil {
-						log.Infof("Unable to GetFDfromID and ret %d and err %s", int(mapFD), err)
-						return fmt.Errorf("unable to get FD: %s", err)
-					}
-					recoveredBpfMap.MapFD = uint32(mapFD)
-					log.Infof("Recovered map Name %s and FD %d", mapName, mapFD)
-					sdkCache.Set(mapName, mapFD)
-					//Fill BPF map metadata
-					recoveredBpfMapMetaData := ebpf_maps.CreateEBPFMapInput{
-						Type:       bpfMapInfo.Type,
-						KeySize:    bpfMapInfo.KeySize,
-						ValueSize:  bpfMapInfo.ValueSize,
-						MaxEntries: bpfMapInfo.MaxEntries,
-						Flags:      bpfMapInfo.MapFlags,
-						Name:       mapName,
-					}
-					recoveredBpfMap.MapMetaData = recoveredBpfMapMetaData
-					loadedGlobalMaps[pinPath] = recoveredBpfMap
+		var mapDirErr error
+		if _, err := os.Stat(constdef.MAP_BPF_FS); err == nil {
+			// The callback always returns nil, so Walk's result is not checked.
+			filepath.Walk(constdef.MAP_BPF_FS, func(pinPath string, fsinfo os.FileInfo, err error) error {
+				if err != nil {
+					log.Errorf("Skipping map pin %s during global recovery: %v", pinPath, err)
+					recoveryErrs = append(recoveryErrs, fmt.Errorf("map pin %s: %w", pinPath, err))
+					return nil
 				}
-			}
-			return nil
-		}); err != nil {
-			log.Infof("Error walking bpf map directory:", err)
-			return nil, fmt.Errorf("error walking the bpfdirectory %v", err)
+				if !fsinfo.IsDir() {
+					pinsSeen++
+					// Parsed once, then classified by the resulting name.
+					mapName, _, parseErr := b.GetMapNameFromBPFPinPath(pinPath)
+					if parseErr != nil {
+						// Not a global map (e.g. a legacy pin); skip it.
+						log.Errorf("Skipping map pin %s during global recovery: %v", pinPath, parseErr)
+						return nil
+					}
+					if b.isGlobalMap(mapName) {
+						log.Infof("Found global pinpath %s for map %s", pinPath, mapName)
+						bpfMapInfo, err := b.mapApi.GetMapFromPinPath(pinPath)
+						if err != nil {
+							log.Errorf("Skipping global map pin %s, unable to get mapInfo: %v", pinPath, err)
+							recoveryErrs = append(recoveryErrs, fmt.Errorf("map pin %s: unable to get mapInfo: %w", pinPath, err))
+							return nil
+						}
+						mapID := bpfMapInfo.Id
+
+						recoveredBpfMap := ebpf_maps.BpfMap{}
+
+						//Fill BPF map
+						recoveredBpfMap.MapID = uint32(mapID)
+						//Fill New FD since old FDs will be deleted on recovery
+						mapFD, err := mapFDFromID(int(mapID))
+						if err != nil {
+							log.Errorf("Skipping global map pin %s, unable to get FD from ID %d: %v", pinPath, int(mapID), err)
+							recoveryErrs = append(recoveryErrs, fmt.Errorf("map pin %s: unable to get FD from ID %d: %w", pinPath, int(mapID), err))
+							return nil
+						}
+						recoveredBpfMap.MapFD = uint32(mapFD)
+						log.Infof("Recovered map Name %s and FD %d", mapName, mapFD)
+						sdkCache.Set(mapName, mapFD)
+						recoveredNames[mapName] = struct{}{}
+						//Fill BPF map metadata
+						recoveredBpfMapMetaData := ebpf_maps.CreateEBPFMapInput{
+							Type:       bpfMapInfo.Type,
+							KeySize:    bpfMapInfo.KeySize,
+							ValueSize:  bpfMapInfo.ValueSize,
+							MaxEntries: bpfMapInfo.MaxEntries,
+							Flags:      bpfMapInfo.MapFlags,
+							Name:       mapName,
+						}
+						recoveredBpfMap.MapMetaData = recoveredBpfMapMetaData
+						loadedGlobalMaps[pinPath] = recoveredBpfMap
+					}
+				}
+				return nil
+			})
+		} else if !os.IsNotExist(err) {
+			mapDirErr = err
+		}
+		// A missing map directory is not an error: nothing is pinned on a first start.
+		if mapDirErr != nil {
+			log.Errorf("Error walking bpf map directory: %v", mapDirErr)
+			return nil, fmt.Errorf("error walking the bpf directory: %w", mapDirErr)
 		}
 	} else {
 		log.Infof("error checking BPF FS, please make sure it is mounted %v", err)
 		return nil, fmt.Errorf("error checking BPF FS, please make sure it is mounted")
 	}
+
+	// Pins but no match: Config does not describe this node, not "no global state".
+	if len(loadedGlobalMaps) == 0 && pinsSeen > 0 && len(recoveryErrs) == 0 {
+		log.Errorf("recovered no global maps from %d pin(s); check Config.GlobalMaps and Config.GlobalPinPrefix", pinsSeen)
+		return nil, fmt.Errorf("recovered no global maps from %d pin(s): none matched the configured global pin prefix %q", pinsSeen, b.globalPinPrefix)
+	}
+	// Some, but not all, of the configured maps were found.
+	if len(recoveredNames) > 0 && len(recoveredNames) != len(b.globalMaps) {
+		missing := make([]string, 0, len(b.globalMaps))
+		for name := range b.globalMaps {
+			if _, ok := recoveredNames[name]; !ok {
+				missing = append(missing, name)
+			}
+		}
+		log.Errorf("recovered %d of %d configured global map(s) from %d pin(s); missing %v", len(recoveredNames), len(b.globalMaps), pinsSeen, missing)
+		recoveryErrs = append(recoveryErrs, fmt.Errorf("recovered %d of %d configured global map(s), missing %v", len(recoveredNames), len(b.globalMaps), missing))
+	}
+
+	if len(recoveryErrs) > 0 {
+		return loadedGlobalMaps, fmt.Errorf("%w: %d error(s): %w",
+			ErrPartialRecovery, len(recoveryErrs), errors.Join(recoveryErrs...))
+	}
 	return loadedGlobalMaps, nil
 }
 
+// RecoverAllBpfProgramsAndMaps walks the BPF filesystem and rebuilds the per-pod
+// programs and maps pinned there, keyed by program pin path, with freshly opened FDs.
+//
+// Partial by design: a pin it cannot read or parse costs only its workload. It then
+// returns the usable result TOGETHER WITH an error wrapping ErrPartialRecovery;
+// callers must test errors.Is rather than treating it as total failure. A program
+// whose maps cannot be fully resolved is dropped, since callers gate on
+// Program.ProgFD alone. A program pin classified global is skipped uncounted: the
+// SDK creates none, so it is foreign. FDs in the result belong to the caller; any
+// other FD opened here is closed.
 func (b *bpfSDKClient) RecoverAllBpfProgramsAndMaps() (map[string]BpfData, error) {
 	_, err := os.Stat(constdef.BPF_DIR_MNT)
 	if err != nil {
 		log.Infof("BPF FS directory is not present")
-		return nil, fmt.Errorf("eBPF FS directory is not present %v", err)
+		return nil, fmt.Errorf("eBPF FS directory is not present: %w", err)
 	}
 
 	var statfs syscall.Statfs_t
@@ -1321,6 +1492,33 @@ func (b *bpfSDKClient) RecoverAllBpfProgramsAndMaps() (map[string]BpfData, error
 	mapIDsToNames := make(map[int]string)
 	mapPodSelector := make(map[string]map[int]string)
 	mapIDsToFDs := make(map[int]int)
+
+	// mapIDsToFDs holds FDs opened here; any not returned are closed on exit.
+
+	defer func() {
+		returnedMapIDs := make(map[int]struct{})
+
+		for _, bpfData := range loadedPrograms {
+			for _, bpfMap := range bpfData.Maps {
+				returnedMapIDs[int(bpfMap.MapID)] = struct{}{}
+			}
+		}
+
+		for mapID, mapFD := range mapIDsToFDs {
+			if _, returned := returnedMapIDs[mapID]; returned {
+				continue
+			}
+
+			log.Infof("Closing non recovered map FD %d for map ID %d", mapFD, mapID)
+
+			if err := unix.Close(mapFD); err != nil {
+				log.Errorf(
+					"Failed to close non recovered map FD %d for map ID %d: %v",
+					mapFD, mapID, err,
+				)
+			}
+		}
+	}()
 
 	mapsDirExists := true
 	progsDirExists := true
@@ -1334,34 +1532,55 @@ func (b *bpfSDKClient) RecoverAllBpfProgramsAndMaps() (map[string]BpfData, error
 		progsDirExists = false
 	}
 
+	// recoveryErrs collects per-pin failures so the walk continues.
+	var recoveryErrs []error
+
 	if err := syscall.Statfs(constdef.BPF_DIR_MNT, &statfs); err == nil && statfs.Type == unix.BPF_FS_MAGIC {
 		if mapsDirExists {
-			if err := filepath.Walk(constdef.MAP_BPF_FS, func(pinPath string, fsinfo os.FileInfo, err error) error {
+			// The callback always returns nil, so Walk's result is not checked.
+			filepath.Walk(constdef.MAP_BPF_FS, func(pinPath string, fsinfo os.FileInfo, err error) error {
 				if err != nil {
-					return err
+					log.Errorf("Skipping map pin %s during recovery: %v", pinPath, err)
+					recoveryErrs = append(recoveryErrs, fmt.Errorf("map pin %s: %w", pinPath, err))
+					return nil
 				}
 				if !fsinfo.IsDir() {
-					log.Infof("Dumping pinpaths - ", pinPath)
+					log.Infof("Dumping pinpaths - %s", pinPath)
 
 					bpfMapInfo, err := b.mapApi.GetMapFromPinPath(pinPath)
 					if err != nil {
-						log.Infof("error getting mapInfo for pin path, this shouldn't happen")
-						return err
+						log.Errorf("Skipping map pin %s, unable to get mapInfo: %v", pinPath, err)
+						recoveryErrs = append(recoveryErrs, fmt.Errorf("map pin %s: unable to get mapInfo: %w", pinPath, err))
+						return nil
 					}
 					mapID := bpfMapInfo.Id
 					log.Infof("Got ID %d", mapID)
 					//Get map name
-					mapName, mapNamespace := b.GetMapNameFromBPFPinPath(pinPath)
+					mapName, mapNamespace, err := b.GetMapNameFromBPFPinPath(pinPath)
+					if err != nil {
+						// Unparseable pin filename: skip it; the walk owns the reporting.
+						log.Errorf("Skipping map pin %s: %v", pinPath, err)
+						recoveryErrs = append(recoveryErrs, err)
+						return nil
+					}
 					mapIDsToNames[int(mapID)] = mapName
 
-					if b.IsMapGlobal(pinPath) {
+					if b.isGlobalMap(mapName) {
+						// Global maps resolve through sdkCache, populated by RecoverGlobalMaps.
+						return nil
+					}
+					if !b.isNamespacedMap(mapName) {
+						// In neither list: a Config error (loadMap would treat it as global); surface it.
+						log.Errorf("map pin %s: map %q is in neither Config.NamespacedMaps nor Config.GlobalMaps; programs referencing it cannot be recovered", pinPath, mapName)
+						recoveryErrs = append(recoveryErrs, fmt.Errorf("map pin %s: map %q is in neither NamespacedMaps nor GlobalMaps", pinPath, mapName))
 						return nil
 					}
 					//Fill New FD since old FDs will be deleted on recovery
-					mapFD, err := utils.GetMapFDFromID(int(mapID))
+					mapFD, err := mapFDFromID(int(mapID))
 					if err != nil {
-						log.Infof("Unable to GetFDfromID and ret %d and err %s", int(mapFD), err)
-						return fmt.Errorf("unable to get FD: %s", err)
+						log.Errorf("Skipping map pin %s, unable to get FD from ID %d: %v", pinPath, int(mapID), err)
+						recoveryErrs = append(recoveryErrs, fmt.Errorf("map pin %s: unable to get FD from ID %d: %w", pinPath, int(mapID), err))
+						return nil
 					}
 					log.Infof("Got FD %d", mapFD)
 					mapIDsToFDs[int(mapID)] = mapFD
@@ -1370,47 +1589,54 @@ func (b *bpfSDKClient) RecoverAllBpfProgramsAndMaps() (map[string]BpfData, error
 					mapPodSelector[mapNamespace] = mapIDsToNames
 				}
 				return nil
-			}); err != nil {
-				log.Infof("Error walking bpf map directory:", err)
-				return nil, fmt.Errorf("failed walking the bpfdirectory %v", err)
-			}
+			})
 		}
 
 		if progsDirExists {
-			if err := filepath.Walk(constdef.PROG_BPF_FS, func(pinPath string, fsinfo os.FileInfo, err error) error {
+			// As above, Walk's result is not checked.
+			filepath.Walk(constdef.PROG_BPF_FS, func(pinPath string, fsinfo os.FileInfo, err error) error {
 				if err != nil {
-					return err
+					log.Errorf("Skipping prog pin %s during recovery: %v", pinPath, err)
+					recoveryErrs = append(recoveryErrs, fmt.Errorf("prog pin %s: %w", pinPath, err))
+					return nil
 				}
 				if !fsinfo.IsDir() {
-					log.Infof("Dumping pinpaths - ", pinPath)
+					log.Infof("Dumping pinpaths - %s", pinPath)
 
 					pgmData := ebpf_progs.BpfProgram{
 						PinPath: pinPath,
 					}
-					splittedPinPath := strings.Split(pinPath, "/")
-					podIdentifier := strings.SplitN(splittedPinPath[len(splittedPinPath)-1], "_", 2)
-					log.Infof("Found Identified - %s : %s", podIdentifier[0], podIdentifier[1])
-
-					progNamespace := podIdentifier[0]
-					if progNamespace == "global" {
-						log.Infof("Skipping global progs")
+					progNamespace, _, isGlobal, err := b.GetProgIdentifierFromBPFPinPath(pinPath)
+					if isGlobal {
+						// The SDK creates no global programs: a foreign pin, or an unmigrated legacy pin for a pod named "<prefix>*", which must leave a trace.
+						log.Errorf("Skipping prog pin %s classified as global; the SDK creates no global programs, so this is a foreign pin or a legacy pin for a pod named %q*", pinPath, b.globalPinPrefix)
+						return nil
+					}
+					if err != nil {
+						// Unparseable pin filename: see the map walk.
+						log.Errorf("Skipping prog pin %s: %v", pinPath, err)
+						recoveryErrs = append(recoveryErrs, err)
 						return nil
 					}
 
 					bpfProgInfo, progFD, err := (b.progApi).GetProgFromPinPath(pinPath)
 					if err != nil {
-						log.Infof("Failed to progInfo for pinPath %s", pinPath)
-						return err
+						log.Errorf("Skipping prog pin %s, unable to get progInfo: %v", pinPath, err)
+						recoveryErrs = append(recoveryErrs, fmt.Errorf("prog pin %s: unable to get progInfo: %w", pinPath, err))
+						return nil
 					}
 					pgmData.ProgFD = progFD
 
 					recoveredMapData := make(map[string]ebpf_maps.BpfMap)
 					if bpfProgInfo.NrMapIDs > 0 {
 						log.Infof("Have associated maps to link")
-						associatedBpfMapList, associatedBPFMapIDs, err := ebpf_progs.BpfGetMapInfoFromProgInfo(progFD, bpfProgInfo.NrMapIDs)
+						associatedBpfMapList, associatedBPFMapIDs, err := getMapInfoFromProgInfo(progFD, bpfProgInfo.NrMapIDs)
 						if err != nil {
-							log.Infof("Failed to get associated maps")
-							return err
+							log.Errorf("Skipping prog pin %s, unable to get associated maps: %v", pinPath, err)
+							recoveryErrs = append(recoveryErrs, fmt.Errorf("prog pin %s: unable to get associated maps: %w", pinPath, err))
+							// Nothing will own this FD; the pin keeps the program alive.
+							unix.Close(progFD)
+							return nil
 						}
 						for mapInfoIdx := 0; mapInfoIdx < len(associatedBpfMapList); mapInfoIdx++ {
 							bpfMapInfo := associatedBpfMapList[mapInfoIdx]
@@ -1422,10 +1648,20 @@ func (b *bpfSDKClient) RecoverAllBpfProgramsAndMaps() (map[string]BpfData, error
 
 							mapIds, ok := mapPodSelector[progNamespace]
 							if !ok {
-								log.Infof("Failed to get ID for %s", progNamespace)
-								return fmt.Errorf("failed to get err")
+								// No recovered maps for this workload: drop the program so the caller reloads it.
+								log.Errorf("prog pin %s: no recovered maps for %s, dropping program", pinPath, progNamespace)
+								recoveryErrs = append(recoveryErrs, fmt.Errorf("prog pin %s: no recovered maps for %s", pinPath, progNamespace))
+								unix.Close(progFD)
+								return nil
 							}
-							mapName := mapIds[int(recoveredBpfMap.MapID)]
+							mapName, ok := mapIds[int(recoveredBpfMap.MapID)]
+							if !ok {
+								// This program's map was not recovered: drop it so the caller reloads.
+								log.Errorf("prog pin %s: no recovered map for %s with map ID %d, dropping program", pinPath, progNamespace, int(newMapID))
+								recoveryErrs = append(recoveryErrs, fmt.Errorf("prog pin %s: no recovered map for %s with map ID %d", pinPath, progNamespace, int(newMapID)))
+								unix.Close(progFD)
+								return nil
+							}
 
 							var mapFD int
 							//Check in global cache for global maps
@@ -1437,8 +1673,11 @@ func (b *bpfSDKClient) RecoverAllBpfProgramsAndMaps() (map[string]BpfData, error
 								//Fill New FD since old FDs will be deleted on recovery
 								localMapFD, ok := mapIDsToFDs[int(newMapID)]
 								if !ok {
-									log.Infof("Unable to get FD from ID %d", int(newMapID))
-									return fmt.Errorf("unable to get FD")
+									// Unresolvable map FD: drop the program.
+									log.Errorf("prog pin %s: unable to get FD from map ID %d (%s), dropping program", pinPath, int(newMapID), mapName)
+									recoveryErrs = append(recoveryErrs, fmt.Errorf("prog pin %s: unable to get FD from map ID %d (%s)", pinPath, int(newMapID), mapName))
+									unix.Close(progFD)
+									return nil
 								}
 								mapFD = localMapFD
 							}
@@ -1466,24 +1705,32 @@ func (b *bpfSDKClient) RecoverAllBpfProgramsAndMaps() (map[string]BpfData, error
 					loadedPrograms[pinPath] = recoveredBPFdata
 				}
 				return nil
-			}); err != nil {
-				log.Infof("Error walking bpf prog directory:", err)
-				return nil, fmt.Errorf("failed walking the bpfdirectory %v", err)
-			}
+			})
 		}
 	} else {
 		log.Infof("error checking BPF FS, please make sure it is mounted %v", err)
 		return nil, fmt.Errorf("error checking BPF FS, please make sure it is mounted")
 	}
+
+	if len(recoveryErrs) > 0 {
+		// Count is errors, not pins: one prog pin can add an entry per unresolved map.
+		return loadedPrograms, fmt.Errorf("%w: %d error(s): %w",
+			ErrPartialRecovery, len(recoveryErrs), errors.Join(recoveryErrs...))
+	}
+
 	//Return DS here
 	return loadedPrograms, nil
 }
 
+// GetAllBpfProgramsAndMaps returns a read-only listing of the per-pod programs and
+// maps pinned on the node, keyed by program pin path. It returns no FDs (ProgID is
+// set, ProgFD and MapFD are not) and closes everything it opens. Partial by design,
+// with the same ErrPartialRecovery contract as RecoverAllBpfProgramsAndMaps; unlike
+// it, a program with unresolved maps is still listed with those maps omitted.
 func (b *bpfSDKClient) GetAllBpfProgramsAndMaps() (map[string]BpfData, error) {
 	_, err := os.Stat(constdef.BPF_DIR_MNT)
 	if err != nil {
-		log.Infof("BPF FS directory is not present")
-		return nil, fmt.Errorf("eBPF FS directory is not present %v", err)
+		return nil, fmt.Errorf("eBPF FS directory is not present: %w", err)
 	}
 
 	var statfs syscall.Statfs_t
@@ -1505,75 +1752,98 @@ func (b *bpfSDKClient) GetAllBpfProgramsAndMaps() (map[string]BpfData, error) {
 		progsDirExists = false
 	}
 
+	// walkErrs collects per-pin failures so the walk continues.
+	var walkErrs []error
+
 	if err := syscall.Statfs(constdef.BPF_DIR_MNT, &statfs); err == nil && statfs.Type == unix.BPF_FS_MAGIC {
 		if mapsDirExists {
-			if err := filepath.Walk(constdef.MAP_BPF_FS, func(pinPath string, fsinfo os.FileInfo, err error) error {
+			// The callback always returns nil, so Walk's result is not checked.
+			filepath.Walk(constdef.MAP_BPF_FS, func(pinPath string, fsinfo os.FileInfo, err error) error {
 				if err != nil {
-					return err
+					log.Errorf("Skipping map pin %s: %v", pinPath, err)
+					walkErrs = append(walkErrs, fmt.Errorf("map pin %s: %w", pinPath, err))
+					return nil
 				}
 				if !fsinfo.IsDir() {
-					log.Infof("Dumping pinpaths - ", pinPath)
+					log.Infof("Dumping pinpaths - %s", pinPath)
 
 					bpfMapInfo, err := b.mapApi.GetMapFromPinPath(pinPath)
 					if err != nil {
-						log.Infof("error getting mapInfo for pin path, this shouldn't happen")
-						return err
+						log.Errorf("Skipping map pin %s, unable to get mapInfo: %v", pinPath, err)
+						walkErrs = append(walkErrs, fmt.Errorf("map pin %s: unable to get mapInfo: %w", pinPath, err))
+						return nil
 					}
 					mapID := bpfMapInfo.Id
 					log.Infof("Got ID %d", mapID)
 					//Get map name
-					mapName, mapNamespace := b.GetMapNameFromBPFPinPath(pinPath)
+					mapName, mapNamespace, err := b.GetMapNameFromBPFPinPath(pinPath)
+					if err != nil {
+						// Unparseable pin filename: skip it; the walk owns the reporting.
+						log.Errorf("Skipping map pin %s: %v", pinPath, err)
+						walkErrs = append(walkErrs, err)
+						return nil
+					}
 					mapIDsToNames[int(mapID)] = mapName
 
 					log.Infof("Adding ID %d to name %s and NS %s", mapID, mapName, mapNamespace)
 					mapPodSelector[mapNamespace] = mapIDsToNames
 				}
 				return nil
-			}); err != nil {
-				log.Infof("Error walking bpfdirectory:", err)
-				return nil, fmt.Errorf("failed walking the bpfdirectory %v", err)
-			}
+			})
 		}
 
 		if progsDirExists {
-			if err := filepath.Walk(constdef.PROG_BPF_FS, func(pinPath string, fsinfo os.FileInfo, err error) error {
+			// As above, Walk's result is not checked.
+			filepath.Walk(constdef.PROG_BPF_FS, func(pinPath string, fsinfo os.FileInfo, err error) error {
 				if err != nil {
-					return err
+					log.Errorf("Skipping prog pin %s: %v", pinPath, err)
+					walkErrs = append(walkErrs, fmt.Errorf("prog pin %s: %w", pinPath, err))
+					return nil
 				}
 				if !fsinfo.IsDir() {
-					log.Infof("Dumping pinpaths - ", pinPath)
+					log.Infof("Dumping pinpaths - %s", pinPath)
 
 					pgmData := ebpf_progs.BpfProgram{
 						PinPath: pinPath,
 					}
-					splittedPinPath := strings.Split(pinPath, "/")
-					podIdentifier := strings.SplitN(splittedPinPath[len(splittedPinPath)-1], "_", 2)
-					log.Infof("Found Identified - %s : %s", podIdentifier[0], podIdentifier[1])
-
-					mapNamespace := podIdentifier[0]
-					if mapNamespace == "global" {
-						log.Infof("Skipping global progs")
+					mapNamespace, _, isGlobal, err := b.GetProgIdentifierFromBPFPinPath(pinPath)
+					if isGlobal {
+						// As in the recovery walk: foreign pin or unmigrated legacy pin.
+						log.Errorf("Skipping prog pin %s classified as global; the SDK creates no global programs, so this is a foreign pin or a legacy pin for a pod named %q*", pinPath, b.globalPinPrefix)
+						return nil
+					}
+					if err != nil {
+						// Unparseable pin filename: see the map walk.
+						log.Errorf("Skipping prog pin %s: %v", pinPath, err)
+						walkErrs = append(walkErrs, err)
 						return nil
 					}
 
 					bpfProgInfo, progFD, err := (b.progApi).GetProgFromPinPath(pinPath)
 					if err != nil {
-						log.Infof("Failed to progInfo for pinPath %s", pinPath)
-						return err
+						log.Errorf("Skipping prog pin %s, unable to get progInfo: %v", pinPath, err)
+						walkErrs = append(walkErrs, fmt.Errorf("prog pin %s: unable to get progInfo: %w", pinPath, err))
+						return nil
 					}
+					// No FD is returned, so close ours on every path out; the pin keeps the program alive.
+					defer func() {
+						if closeErr := unix.Close(progFD); closeErr != nil {
+							log.Errorf("prog pin %s: failed to close prog FD %d: %v", pinPath, progFD, closeErr)
+						}
+					}()
+
 					pgmData.ProgID = int(bpfProgInfo.ID)
 					//Conv type to string here
 
 					recoveredMapData := make(map[string]ebpf_maps.BpfMap)
 					if bpfProgInfo.NrMapIDs > 0 {
 						log.Infof("Have associated maps to link")
-						associatedBpfMapList, associatedBPFMapIDs, err := ebpf_progs.BpfGetMapInfoFromProgInfo(progFD, bpfProgInfo.NrMapIDs)
+						associatedBpfMapList, associatedBPFMapIDs, err := getMapInfoFromProgInfo(progFD, bpfProgInfo.NrMapIDs)
 						if err != nil {
-							log.Infof("Failed to get associated maps")
-							return err
+							log.Errorf("Skipping prog pin %s, unable to get associated maps: %v", pinPath, err)
+							walkErrs = append(walkErrs, fmt.Errorf("prog pin %s: unable to get associated maps: %w", pinPath, err))
+							return nil
 						}
-						//Close progFD..we don't need it
-						unix.Close(progFD)
 						for mapInfoIdx := 0; mapInfoIdx < len(associatedBpfMapList); mapInfoIdx++ {
 							bpfMapInfo := associatedBpfMapList[mapInfoIdx]
 							newMapID := associatedBPFMapIDs[mapInfoIdx]
@@ -1584,10 +1854,18 @@ func (b *bpfSDKClient) GetAllBpfProgramsAndMaps() (map[string]BpfData, error) {
 
 							mapIds, ok := mapPodSelector[mapNamespace]
 							if !ok {
-								log.Infof("Failed to ID for %s", mapNamespace)
-								return fmt.Errorf("failed to get err")
+								// No map pins for this workload: keep the program, omit the unresolved map.
+								log.Errorf("prog pin %s: no recovered maps for %s, omitting map ID %d from listing", pinPath, mapNamespace, int(newMapID))
+								walkErrs = append(walkErrs, fmt.Errorf("prog pin %s: no recovered maps for %s", pinPath, mapNamespace))
+								continue
 							}
-							mapName := mapIds[int(recoveredBpfMap.MapID)]
+							mapName, ok := mapIds[int(recoveredBpfMap.MapID)]
+							if !ok {
+								// Omit the unresolved map rather than key it under an empty name.
+								log.Errorf("prog pin %s: no recovered map for %s with map ID %d, omitting from listing", pinPath, mapNamespace, int(newMapID))
+								walkErrs = append(walkErrs, fmt.Errorf("prog pin %s: no recovered map for %s with map ID %d", pinPath, mapNamespace, int(newMapID)))
+								continue
+							}
 
 							recoveredBpfMap.MapFD = 0
 
@@ -1613,15 +1891,19 @@ func (b *bpfSDKClient) GetAllBpfProgramsAndMaps() (map[string]BpfData, error) {
 					loadedPrograms[pinPath] = recoveredBPFdata
 				}
 				return nil
-			}); err != nil {
-				log.Infof("Error walking bpfdirectory:", err)
-				return nil, fmt.Errorf("failed walking the bpfdirectory %v", err)
-			}
+			})
 		}
 	} else {
 		log.Infof("error checking BPF FS, please make sure it is mounted %v", err)
 		return nil, fmt.Errorf("error checking BPF FS, please make sure it is mounted")
 	}
+
+	if len(walkErrs) > 0 {
+		// Count is errors, not pins: one prog pin can add an entry per unresolved map.
+		return loadedPrograms, fmt.Errorf("%w: %d error(s): %w",
+			ErrPartialRecovery, len(walkErrs), errors.Join(walkErrs...))
+	}
+
 	//Return DS here
 	return loadedPrograms, nil
 }
