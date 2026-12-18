@@ -1234,6 +1234,20 @@ func (m *mapClassifier) GetMapNameFromBPFPinPath(pinPath string) (string, string
 	return mapName, mapName
 }
 
+// progNamespaceFromPinPath returns the namespace prefix of a pinned program's
+// file name, which is expected to look like <namespace>_<prog>. ok is false
+// when the name has no "_", so callers can skip pins they didn't create
+// instead of indexing past the end of the split.
+func progNamespaceFromPinPath(pinPath string) (namespace string, ok bool) {
+	splittedPinPath := strings.Split(pinPath, "/")
+	namespace, progName, ok := strings.Cut(splittedPinPath[len(splittedPinPath)-1], "_")
+	if !ok {
+		return "", false
+	}
+	log.Infof("Found Identified - %s : %s", namespace, progName)
+	return namespace, true
+}
+
 func (m *mapClassifier) IsMapGlobal(pinPath string) bool {
 	mapName, _ := m.GetMapNameFromBPFPinPath(pinPath)
 	return !m.isNamespacedMap(mapName)
@@ -1387,11 +1401,11 @@ func (b *bpfSDKClient) RecoverAllBpfProgramsAndMaps() (map[string]BpfData, error
 					pgmData := ebpf_progs.BpfProgram{
 						PinPath: pinPath,
 					}
-					splittedPinPath := strings.Split(pinPath, "/")
-					podIdentifier := strings.SplitN(splittedPinPath[len(splittedPinPath)-1], "_", 2)
-					log.Infof("Found Identified - %s : %s", podIdentifier[0], podIdentifier[1])
-
-					progNamespace := podIdentifier[0]
+					progNamespace, ok := progNamespaceFromPinPath(pinPath)
+					if !ok {
+						log.Infof("Skipping pin path %s: file name is not <namespace>_<prog>", pinPath)
+						return nil
+					}
 					if progNamespace == "global" {
 						log.Infof("Skipping global progs")
 						return nil
@@ -1546,11 +1560,11 @@ func (b *bpfSDKClient) GetAllBpfProgramsAndMaps() (map[string]BpfData, error) {
 					pgmData := ebpf_progs.BpfProgram{
 						PinPath: pinPath,
 					}
-					splittedPinPath := strings.Split(pinPath, "/")
-					podIdentifier := strings.SplitN(splittedPinPath[len(splittedPinPath)-1], "_", 2)
-					log.Infof("Found Identified - %s : %s", podIdentifier[0], podIdentifier[1])
-
-					mapNamespace := podIdentifier[0]
+					mapNamespace, ok := progNamespaceFromPinPath(pinPath)
+					if !ok {
+						log.Infof("Skipping pin path %s: file name is not <namespace>_<prog>", pinPath)
+						return nil
+					}
 					if mapNamespace == "global" {
 						log.Infof("Skipping global progs")
 						return nil
