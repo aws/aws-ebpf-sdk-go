@@ -680,6 +680,45 @@ func TestGetMapNameFromBPFPinPath(t *testing.T) {
 	}
 }
 
+func TestProgNamespaceFromPinPath(t *testing.T) {
+	tests := []struct {
+		name          string
+		pinPath       string
+		wantNamespace string
+		wantOK        bool
+	}{
+		{
+			name:          "Pod prog pinpath",
+			pinPath:       "/sys/fs/bpf/globals/aws/programs/hello-udp-748dc8d996-default_handle_ingress",
+			wantNamespace: "hello-udp-748dc8d996-default",
+			wantOK:        true,
+		},
+		{
+			name:          "Global prog pinpath",
+			pinPath:       "/sys/fs/bpf/globals/aws/programs/global_handle_egress",
+			wantNamespace: "global",
+			wantOK:        true,
+		},
+		{
+			name:    "File name without underscore",
+			pinPath: "/sys/fs/bpf/globals/aws/programs/nounderscore",
+			wantOK:  false,
+		},
+		{
+			name:    "Underscore only in a parent directory",
+			pinPath: "/sys/fs/bpf/globals/aws/programs/some_dir/nounderscore",
+			wantOK:  false,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			gotNamespace, gotOK := progNamespaceFromPinPath(tt.pinPath)
+			assert.Equal(t, tt.wantOK, gotOK)
+			assert.Equal(t, tt.wantNamespace, gotNamespace)
+		})
+	}
+}
+
 func TestMapGlobal(t *testing.T) {
 	type args struct {
 		pinPath string
