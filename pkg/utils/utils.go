@@ -39,7 +39,7 @@ type BPFInsn struct {
 }
 
 type BpfPin struct {
-	Pathname  uintptr
+	Pathname  unsafe.Pointer
 	Fd        uint32
 	FileFlags uint32
 }
@@ -62,7 +62,7 @@ func PinObject(objFD uint32, pinPath string) error {
 
 	pinAttr := BpfPin{
 		Fd:       uint32(objFD),
-		Pathname: uintptr(unsafe.Pointer(&cPath[0])),
+		Pathname: unsafe.Pointer(&cPath[0]),
 	}
 	pinData := unsafe.Pointer(&pinAttr)
 	pinDataSize := unsafe.Sizeof(pinAttr)
